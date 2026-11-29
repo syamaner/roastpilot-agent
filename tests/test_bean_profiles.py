@@ -35,6 +35,8 @@ from roastpilot_agent.seed import (
     SEED_BEAN_PROFILES,
     SUMATRA_MANDHELING_ID,
     SUMATRA_MANDHELING_SEED,
+    TAIWAN_GUOXING_BOURBON_HONEY_ID,
+    TAIWAN_GUOXING_BOURBON_HONEY_SEED,
 )
 from roastpilot_agent.store import (
     BeanDraftAttemptAlreadyClaimedError,
@@ -1063,11 +1065,41 @@ def test_sumatra_mandheling_seed_values() -> None:
 
 
 def test_seed_bean_profiles_collection() -> None:
-    """The built-in seed set: Koke + Huila + El Durazno + Diamante + Mandheling."""
+    """The built-in seed set: Koke + Huila + El Durazno + Diamante + Mandheling + Guoxing."""
     assert SEED_BEAN_PROFILES == (
         ETHIOPIA_KOKE_SEED,
         COLOMBIA_HUILA_SEED,
         GUATEMALA_EL_DURAZNO_SEED,
         EL_SALVADOR_DIAMANTE_SEED,
         SUMATRA_MANDHELING_SEED,
+        TAIWAN_GUOXING_BOURBON_HONEY_SEED,
     )
+
+
+def test_taiwan_guoxing_bourbon_honey_seed_locked_values() -> None:
+    """The Taiwan Nantou Guoxing Bourbon (Honey) seed: identity from the bag label,
+    first-roast targets (drop 195 below the 196 guard so the finish law stays on,
+    14 % development, D242 anchor default left in force)."""
+    s = TAIWAN_GUOXING_BOURBON_HONEY_SEED
+    assert s.id == TAIWAN_GUOXING_BOURBON_HONEY_ID
+    assert s.name == "Taiwan Nantou Guoxing Bourbon (Honey)"
+    assert s.bean_origin == "Taiwan"
+    assert s.country == "Taiwan"
+    assert s.farm == "Jia Fang Coffee, Guoxing Township, Nantou County"
+    assert s.bean_varietal == "Bourbon"
+    assert s.bean_species == "arabica"
+    assert s.is_blend is False
+    assert s.processing == "honey"
+    assert s.altitude_m == 1000
+    assert s.source_url == "https://www.jfcoffee.tw/product/detail/554275"
+    assert s.charge_guidance_min_c == 170.0
+    assert s.charge_guidance_max_c == 200.0
+    assert s.initial_heat_percent == 100
+    assert s.initial_fan_percent == 30
+    assert s.pre_fc_heat is None
+    assert s.pre_fc_fan is None
+    assert s.target_drop_temp_c == 195.0  # below the 196 guard: finish law stays enabled
+    assert s.target_development_percent == 14.0
+    assert s.first_crack_bean_temp_c is None  # D242 anchor default until measured
+    assert s.default_bean_weight_grams == 250.0
+    assert "950-1,050 m" in (s.description or "")

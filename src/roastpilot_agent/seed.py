@@ -333,6 +333,59 @@ SUMATRA_MANDHELING_SEED = BeanProfile(
     ),
 )
 
+#: Stable id for the Taiwan Nantou Guoxing Bourbon (Honey) seed.
+TAIWAN_GUOXING_BOURBON_HONEY_ID = "seed-taiwan-nantou-guoxing-bourbon-honey"
+
+#: The Taiwan Nantou Guoxing Bourbon (Honey) seed profile (29 Nov 2026,
+#: operator-approved targets). A 1 kg green bag bought from the producer, Jia
+#: Fang Coffee (Guoxing Township, Nantou County); every identity field below
+#: is from the bag label except the source URL, which is the producer's shop
+#: page for the same lot sold roasted. A first roast on this bean, so the
+#: targets are a starting point the operator edits to taste.
+TAIWAN_GUOXING_BOURBON_HONEY_SEED = BeanProfile(
+    id=TAIWAN_GUOXING_BOURBON_HONEY_ID,
+    created_at=_SEED_TIMESTAMP,
+    updated_at=_SEED_TIMESTAMP,
+    name="Taiwan Nantou Guoxing Bourbon (Honey)",
+    bean_origin="Taiwan",
+    country="Taiwan",
+    farm="Jia Fang Coffee, Guoxing Township, Nantou County",
+    bean_varietal="Bourbon",
+    bean_species="arabica",
+    is_blend=False,
+    processing="honey",
+    # The label states 950-1,050 m; 1000 is the centre of that range.
+    altitude_m=1000,
+    source_url="https://www.jfcoffee.tw/product/detail/554275",
+    charge_guidance_min_c=170.0,
+    charge_guidance_max_c=200.0,
+    initial_heat_percent=100,
+    initial_fan_percent=30,
+    # 195 °C = the proven drop line (bitter > 196); the label recommends a
+    # medium roast, which this Hottop reaches at about 195 on its display. It
+    # also keeps the D239 finish law enabled (target below the 196 guard).
+    target_drop_temp_c=195.0,
+    # 14 %: between the delicate-natural 13 % and the washed high-grown
+    # eventual 18 %, for a honey lot the producer roasts medium. The
+    # 28 Nov finish-law roast set 14 % and landed 11.9 %, so 14 is unlikely to
+    # overshoot on a first roast.
+    target_development_percent=14.0,
+    # first_crack_bean_temp_c left unset: the D242 anchor default (180 °C)
+    # applies until this bean's own first crack is measured.
+    default_bean_weight_grams=250.0,
+    description=(
+        "Jia Fang Coffee, Guoxing Township, Nantou County, Taiwan; "
+        "950-1,050 m; Bourbon, honey process. The producer recommends a "
+        "medium roast. Label tasting notes (as printed, with glosses): "
+        "蘆筍 (asparagus), 蜂蜜 (honey), 奶油 (cream), 巧克力 (chocolate). "
+        "Green beans carry a lot "
+        "of silverskin: empty the chaff tray before and after. Lower-grown "
+        "than the Central Americans in the corpus, so the run to first crack "
+        "may be quicker; watch it rather than pre-adjusting. 1 kg bag = four "
+        "250 g roasts."
+    ),
+)
+
 #: Every built-in seed profile, inserted idempotently at startup (#303).
 SEED_BEAN_PROFILES: tuple[BeanProfile, ...] = (
     ETHIOPIA_KOKE_SEED,
@@ -340,4 +393,5 @@ SEED_BEAN_PROFILES: tuple[BeanProfile, ...] = (
     GUATEMALA_EL_DURAZNO_SEED,
     EL_SALVADOR_DIAMANTE_SEED,
     SUMATRA_MANDHELING_SEED,
+    TAIWAN_GUOXING_BOURBON_HONEY_SEED,
 )

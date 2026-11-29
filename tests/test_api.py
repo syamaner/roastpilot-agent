@@ -12232,6 +12232,7 @@ async def test_lifespan_seeds_bean_profiles_idempotently(store: RoastStore) -> N
         ETHIOPIA_KOKE_ID,
         GUATEMALA_EL_DURAZNO_ID,
         SUMATRA_MANDHELING_ID,
+        TAIWAN_GUOXING_BOURBON_HONEY_ID,
     )
 
     service = RoastService(store)
@@ -12240,13 +12241,14 @@ async def test_lifespan_seeds_bean_profiles_idempotently(store: RoastStore) -> N
         first = await store.list_bean_profiles()
     async with app.router.lifespan_context(app):
         second = await store.list_bean_profiles()
-    # Name-ordered: Colombia < El Salvador < Ethiopia < Guatemala < Sumatra.
+    # Name-ordered: Colombia < El Salvador < Ethiopia < Guatemala < Sumatra < Taiwan.
     expected = [
         COLOMBIA_HUILA_ID,
         EL_SALVADOR_DIAMANTE_ID,
         ETHIOPIA_KOKE_ID,
         GUATEMALA_EL_DURAZNO_ID,
         SUMATRA_MANDHELING_ID,
+        TAIWAN_GUOXING_BOURBON_HONEY_ID,
     ]
     assert [p.id for p in first] == expected
     assert [p.id for p in second] == expected  # not double-inserted
@@ -12262,6 +12264,7 @@ async def test_seeded_ethiopia_profile_is_served_over_http(store: RoastStore) ->
         ETHIOPIA_KOKE_ID,
         GUATEMALA_EL_DURAZNO_ID,
         SUMATRA_MANDHELING_ID,
+        TAIWAN_GUOXING_BOURBON_HONEY_ID,
     )
 
     service = RoastService(store)
@@ -12281,6 +12284,7 @@ async def test_seeded_ethiopia_profile_is_served_over_http(store: RoastStore) ->
         GUATEMALA_EL_DURAZNO_ID,
         EL_SALVADOR_DIAMANTE_ID,
         SUMATRA_MANDHELING_ID,
+        TAIWAN_GUOXING_BOURBON_HONEY_ID,
     }
     koke = by_id[ETHIOPIA_KOKE_ID]
     assert koke["name"] == "Ethiopia Yirgacheffe Koke (Natural)"
