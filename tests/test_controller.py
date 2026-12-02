@@ -2114,6 +2114,169 @@ async def test_operator_manual_drop_overrides_low_development() -> None:
 
 
 @pytest.mark.asyncio
+async def test_env_ceiling_after_drop_with_heat_off_does_not_fault() -> None:
+    """#1149 (2 Dec 2026 Pi roast): after a drop that applied heat 0 %, the hot
+    empty drum's env probe overshooting the 240 °C ceiling is recorded, not an
+    emergency stop. The roast stays in cooling and no e-stop is sent."""
+    harness = _development_harness_with_dev_percent(system_dev_percent=14.0)
+    await harness.controller.operator_drop_beans()
+    assert harness.controller.phase is RoastPhase.COOLING
+    harness.reader.readings = [reading(bean=201.0, env=241.0)]
+
+    await harness.controller.tick()
+
+    assert harness.controller.phase is RoastPhase.COOLING
+    assert "emit:fault" not in harness.log
+    recorded = [e for e in harness.sink.evaluations if e.rule == "max_env_temp_after_drop"]
+    assert len(recorded) == 1
+    assert recorded[0].verdict is SafetyVerdict.ALLOW
+    assert not [e for e in harness.sink.evaluations if e.rule == "max_env_temp"]
+
+
+@pytest.mark.asyncio
+async def test_env_ceiling_after_drop_with_heat_still_on_emergency_stops() -> None:
+    """#1149: a drop whose applied heat is above 0 % leaves the ceiling an
+    emergency stop in cooling."""
+    executor = RecordingExecutor(
+        drop_applied_state=AppliedRoasterState(
+            heat_level_percent=20, fan_level_percent=100, cooling_on=True
+        )
+    )
+    harness = _development_harness_with_dev_percent(system_dev_percent=14.0, executor=executor)
+    await harness.controller.operator_drop_beans()
+    assert harness.controller.phase is RoastPhase.COOLING
+    harness.reader.readings = [reading(bean=201.0, env=241.0)]
+
+    await harness.controller.tick()
+
+    assert harness.controller.phase is RoastPhase.FAULTED
+    assert [e for e in harness.sink.evaluations if e.rule == "max_env_temp"]
+    assert not [e for e in harness.sink.evaluations if e.rule == "max_env_temp_after_drop"]
+
+
+@pytest.mark.asyncio
+async def test_env_ceiling_after_unparsed_drop_keeps_pre_drop_heat_and_stops() -> None:
+    """#1149: a drop result that cannot be parsed leaves the pre-drop heat
+    mirror in place, so the post-drop ceiling stays an emergency stop."""
+    executor = RecordingExecutor(drop_applied_state=None)
+    harness = _development_harness_with_dev_percent(system_dev_percent=14.0, executor=executor)
+    harness.controller._current_heat = 55  # pyright: ignore[reportPrivateUsage]
+    await harness.controller.operator_drop_beans()
+    assert harness.controller.phase is RoastPhase.COOLING
+    harness.reader.readings = [reading(bean=201.0, env=241.0)]
+
+    await harness.controller.tick()
+
+    assert harness.controller.phase is RoastPhase.FAULTED
+    assert [e for e in harness.sink.evaluations if e.rule == "max_env_temp"]
+
+
+@pytest.mark.asyncio
+async def test_unparsed_drop_with_a_zero_mirror_is_not_heat_off_evidence() -> None:
+    """#1149 review: a drop result that cannot be parsed proves nothing, even
+    when the heat mirror already reads 0, so the ceiling stays an e-stop."""
+    executor = RecordingExecutor(drop_applied_state=None)
+    harness = _development_harness_with_dev_percent(system_dev_percent=14.0, executor=executor)
+    assert harness.controller._current_heat == 0  # pyright: ignore[reportPrivateUsage]
+    await harness.controller.operator_drop_beans()
+    assert harness.controller.phase is RoastPhase.COOLING
+    harness.reader.readings = [reading(bean=201.0, env=241.0)]
+
+    await harness.controller.tick()
+
+    assert harness.controller.phase is RoastPhase.FAULTED
+    assert [e for e in harness.sink.evaluations if e.rule == "max_env_temp"]
+
+
+@pytest.mark.asyncio
+async def test_bean_ceiling_after_drop_with_heat_off_does_not_fault() -> None:
+    """#1149: the bean probe reads drum air after the drop; its ceiling breach
+    is recorded the same way as the env one."""
+    harness = _development_harness_with_dev_percent(system_dev_percent=14.0)
+    await harness.controller.operator_drop_beans()
+    harness.reader.readings = [reading(bean=231.0, env=220.0)]
+
+    await harness.controller.tick()
+
+    assert harness.controller.phase is RoastPhase.COOLING
+    assert [e for e in harness.sink.evaluations if e.rule == "max_bean_temp_after_drop"]
+    assert not [e for e in harness.sink.evaluations if e.rule == "max_bean_temp"]
+
+
+@pytest.mark.asyncio
+async def test_post_drop_ceiling_alert_is_emitted_once_per_run() -> None:
+    """#1149 review: the operator sees the recorded breach as one live
+    safety_alert, not one per breaching tick."""
+    harness = _development_harness_with_dev_percent(system_dev_percent=14.0)
+    await harness.controller.operator_drop_beans()
+    harness.reader.readings = [reading(bean=201.0, env=241.0)]
+
+    await harness.controller.tick()
+    await harness.controller.tick()
+    await harness.controller.tick()
+
+    alerts = [
+        cast(dict[str, object], p)
+        for k, p in harness.events.events
+        if k is RoastEventKind.SAFETY_ALERT
+    ]
+    assert [a["alert"] for a in alerts] == ["ceiling_exceeded_after_drop"]
+    assert alerts[0]["rule"] == "max_env_temp_after_drop"
+    assert "241.0" in str(alerts[0]["reason"])
+
+
+@pytest.mark.asyncio
+async def test_advisor_drop_with_heat_off_relaxes_the_post_drop_ceiling() -> None:
+    """#1149 review: an autonomous (advisor) drop also records the heat-off
+    evidence, so a later drop path that skipped it would fail here."""
+    advisor = FakeAdvisor([decision(heat=50, fan=60, drop=True)])
+    harness = _development_harness_with_dev_percent(system_dev_percent=18.0, advisor=advisor)
+    harness.controller.request_advisory()
+    await harness.controller.tick()
+    assert harness.controller.phase is RoastPhase.COOLING
+    harness.reader.readings = [reading(bean=201.0, env=241.0)]
+
+    await harness.controller.tick()
+
+    assert harness.controller.phase is RoastPhase.COOLING
+    assert [e for e in harness.sink.evaluations if e.rule == "max_env_temp_after_drop"]
+
+
+@pytest.mark.asyncio
+async def test_restart_recovery_into_cooling_keeps_the_ceiling_an_emergency_stop() -> None:
+    """#1149 review blocker: after a process restart the heat mirror is a
+    default 0, not evidence. A recovery resume into cooling (beans may still be
+    in the drum, no drop happened) keeps the ceiling an emergency stop."""
+    harness = make_harness(readings=[reading()])
+    await harness.controller.recover_from_restart(RoastPhase.DEVELOPMENT)
+    harness.controller.operator_resume(RoastPhase.COOLING)
+    assert harness.controller.phase is RoastPhase.COOLING
+    harness.reader.readings = [reading(bean=201.0, env=241.0)]
+
+    await harness.controller.tick()
+
+    assert harness.controller.phase is RoastPhase.FAULTED
+    assert [e for e in harness.sink.evaluations if e.rule == "max_env_temp"]
+    assert not [e for e in harness.sink.evaluations if e.rule == "max_env_temp_after_drop"]
+
+
+@pytest.mark.asyncio
+async def test_recovery_after_a_drop_voids_the_heat_off_evidence() -> None:
+    """#1149 review blocker (in-process): entering recovery after a heat-off
+    drop clears the evidence, so a resume into cooling stops on the ceiling."""
+    harness = _development_harness_with_dev_percent(system_dev_percent=14.0)
+    await harness.controller.operator_drop_beans()
+    harness.controller.transition_to(RoastPhase.OPERATOR_RECOVERY_REQUIRED)
+    harness.controller.operator_resume(RoastPhase.COOLING)
+    harness.reader.readings = [reading(bean=201.0, env=241.0)]
+
+    await harness.controller.tick()
+
+    assert harness.controller.phase is RoastPhase.FAULTED
+    assert [e for e in harness.sink.evaluations if e.rule == "max_env_temp"]
+
+
+@pytest.mark.asyncio
 async def test_advisor_drop_executes_exactly_at_the_window_floor() -> None:
     """#312 boundary: the guard is ``system_percent >= floor`` (floor = target -
     margin = 20 - 3 = 17). A drop with the system EXACTLY at the floor (17 %) is
@@ -8763,7 +8926,13 @@ async def test_execute_targets_returns_false_when_set_targets_raises() -> None:
 
 class FaultWithoutValuesPolicy(SafetyPolicy):
     def evaluate_telemetry(
-        self, *, phase: RoastPhase, bean_temp_c: float, env_temp_c: float, t0_confirmed: bool
+        self,
+        *,
+        phase: RoastPhase,
+        bean_temp_c: float,
+        env_temp_c: float,
+        t0_confirmed: bool,
+        heat_level_percent: int | None = None,
     ) -> SafetyEvaluation:
         return SafetyEvaluation(
             rule="synthetic_fault",
@@ -8784,7 +8953,13 @@ async def test_fault_without_adjusted_values_skips_hardware_off() -> None:
 
 class ClampingTelemetryPolicy(SafetyPolicy):
     def evaluate_telemetry(
-        self, *, phase: RoastPhase, bean_temp_c: float, env_temp_c: float, t0_confirmed: bool
+        self,
+        *,
+        phase: RoastPhase,
+        bean_temp_c: float,
+        env_temp_c: float,
+        t0_confirmed: bool,
+        heat_level_percent: int | None = None,
     ) -> SafetyEvaluation:
         return SafetyEvaluation(
             rule="synthetic_clamp",

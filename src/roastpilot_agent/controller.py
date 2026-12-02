@@ -148,6 +148,7 @@ from roastpilot_agent.roast_history import (
 )
 from roastpilot_agent.safety import (
     COMMAND_PHASE_MATRIX,
+    POST_DROP_CEILING_RULES,
     SafetyEvaluation,
     SafetyPolicy,
     SafetyVerdict,
@@ -1991,6 +1992,9 @@ class RoastController:
         self._advisory_policy = AdvisoryCallPolicy(config)
         self._current_heat = 0
         self._current_fan = 0
+        # #1149: True only after a drop whose applied state reported heat 0 %.
+        # A default or recovered heat mirror is not evidence that heat is off.
+        self._heat_off_confirmed_by_drop = False
         # Per-process roast counter for the v0.1.9 recording filename (#176).
         # The MCP filename only needs origin + an incrementing number; a simple
         # monotonic per-controller-lifetime counter (incremented at each
@@ -2577,6 +2581,9 @@ class RoastController:
             # D239 (owner, 23 Nov): resuming is unsupported; the finish law
             # never re-engages for the rest of this run.
             self._finish_disabled_for_run = True
+            # #1149: a fault or recovery voids the drop's heat-off evidence, so a
+            # resume into cooling keeps the hard ceilings as emergency stops.
+            self._heat_off_confirmed_by_drop = False
         # Safety-review fix (post-B2, Opus finding, MEDIUM): ``_post_fc_engaged``
         # is True IFF the current DEVELOPMENT dwell was entered via the TRUE
         # first-crack edge (``ROASTING_PRE_FIRST_CRACK -> DEVELOPMENT``) — set
@@ -5009,6 +5016,7 @@ class RoastController:
         if not dispatched or not self._generation_is_current(generation):
             return False
         self._adopt_applied_state(applied)
+        self._note_drop_heat_off(applied)
         self._events.emit(
             RoastEventKind.COMMAND_EXECUTED,
             {"command": "drop_beans", "source": "policy", "reason": reason.value},
@@ -5825,14 +5833,25 @@ class RoastController:
         )
         if validity.verdict is not SafetyVerdict.ALLOW or telemetry is None:
             return validity
-        return self._safety.evaluate_telemetry(
+        evaluation = self._safety.evaluate_telemetry(
             phase=self._phase,
             bean_temp_c=telemetry.bean_temp_c,
             env_temp_c=telemetry.env_temp_c,
             # The real debounced confirmation (E4-S3) — replaces the E4-S2
             # phase-identity proxy per the safety-reviewer carry-forward.
             t0_confirmed=self._t0_confirmed,
+            # #1149: heat counts as known-off only on the evidence of a drop
+            # whose applied state reported 0 % in this run, never from a default
+            # or recovered mirror. Without that evidence the ceilings stay
+            # emergency stops.
+            heat_level_percent=(self._current_heat if self._heat_off_confirmed_by_drop else None),
         )
+        if evaluation.rule in POST_DROP_CEILING_RULES:
+            # #1149: the breach is recorded, not stopped; tell the operator once.
+            self._finish_alert(
+                "ceiling_exceeded_after_drop", rule=evaluation.rule, reason=evaluation.reason
+            )
+        return evaluation
 
     async def _act_on_safety(
         self,
@@ -6172,6 +6191,18 @@ class RoastController:
             return
         self._current_heat = applied.heat_level_percent
         self._current_fan = applied.fan_level_percent
+
+    def _note_drop_heat_off(self, applied: AppliedRoasterState | None) -> None:
+        """Record whether a completed drop proved heat is off (#1149).
+
+        Only a parsed drop result reporting heat exactly 0 % counts. A missing
+        result (parse failure) or any other heat leaves no evidence, so the
+        hard ceilings stay emergency stops in cooling.
+
+        Args:
+            applied: The drop command's applied roaster state, or ``None``.
+        """
+        self._heat_off_confirmed_by_drop = applied is not None and applied.heat_level_percent == 0
 
     def _heat_off_evaluation(self, *, source_rule: str) -> SafetyEvaluation:
         """A synthetic heat-off / overrun-safe-fan fail-safe target (#206).
@@ -6693,6 +6724,7 @@ class RoastController:
                 if not dispatched or not self._generation_is_current(advisory_epoch):
                     return
                 self._adopt_applied_state(applied)
+                self._note_drop_heat_off(applied)
                 self._events.emit(
                     RoastEventKind.COMMAND_EXECUTED,
                     {"command": "drop_beans", "source": "advisor"},
@@ -6941,6 +6973,7 @@ class RoastController:
         self._run_started_monotonic = self._clock()
         self._current_heat = 0
         self._current_fan = 0
+        self._heat_off_confirmed_by_drop = False  # #1149: never carried across runs
         self._last_telemetry = None  # never carry a prior run's reading into this run
         self._last_valid_bean_temp_c = None  # #1116: nor its mark-floor reading
         self._pre_fc_guard_heat_off_latched = False  # #1116: nor its heat-off latch
@@ -7973,6 +8006,7 @@ class RoastController:
         if not dispatched or not self._generation_is_current(generation):
             return
         self._adopt_applied_state(applied)
+        self._note_drop_heat_off(applied)
         self._events.emit(
             RoastEventKind.COMMAND_EXECUTED, {"command": "drop_beans", "source": "operator"}
         )

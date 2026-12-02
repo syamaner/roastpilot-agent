@@ -237,6 +237,27 @@ async def test_target_drop_fires_pre_fc_with_a_low_development_alert() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_finish_target_drop_then_an_empty_drum_overshoot_does_not_fault() -> None:
+    """#1149, the 2 Dec 2026 Pi roast: the finish law drops on target, then the
+    hot empty drum's env probe reads 241 °C in cooling. The policy drop proved
+    heat 0 %, so the breach is recorded and alerted once, not an e-stop."""
+    harness = _charged()
+    _anchor(harness)
+    await _tick(harness, _reading(195.2, ror=8.0))
+    executed = [p for k, p in harness.events.events if k is RoastEventKind.COMMAND_EXECUTED]
+    assert {"command": "drop_beans", "source": "policy", "reason": "finish_target"} in executed
+    assert harness.controller.phase is RoastPhase.COOLING
+
+    await _tick(harness, _reading(201.0, ror=8.0, env=241.0))
+
+    assert harness.controller.phase is RoastPhase.COOLING
+    assert [e for e in harness.sink.evaluations if e.rule == "max_env_temp_after_drop"]
+    assert not [e for e in harness.sink.evaluations if e.rule == "max_env_temp"]
+    alerts = [p for k, p in harness.events.events if k is RoastEventKind.SAFETY_ALERT]
+    assert any(a.get("alert") == "ceiling_exceeded_after_drop" for a in alerts)  # type: ignore[union-attr]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("reading", "elapsed_s", "why"),
     [
