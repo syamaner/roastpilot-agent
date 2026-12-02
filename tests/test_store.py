@@ -64,6 +64,7 @@ EXPECTED_TABLES = {
     "fault_control_lease",
     "process_epoch",
     "start_attempt_hold",
+    "faulted_run_exports",
 }
 
 EXPECTED_INDEXES = {
@@ -900,7 +901,7 @@ async def test_v13_migration_adds_excluded_flag_back_compat(
     upgraded = RoastStore(db_path=db_path)
     await upgraded.initialize()
     try:
-        assert await upgraded.schema_version() == 23 == len(MIGRATIONS)
+        assert await upgraded.schema_version() == 24 == len(MIGRATIONS)
         row = await fetch_one(upgraded, "SELECT excluded FROM roast_runs WHERE id = 'run-1'")
         assert row == (0,)
         detail = await upgraded.read_run("run-1")
@@ -916,11 +917,11 @@ async def test_v13_migration_adds_excluded_flag_back_compat(
 
 
 @pytest.mark.asyncio
-async def test_fresh_store_is_v23(tmp_store: RoastStore) -> None:
-    """A brand-new store lands on the current (v23) schema version."""
+async def test_fresh_store_is_v24(tmp_store: RoastStore) -> None:
+    """A brand-new store lands on the current (v24) schema version."""
     await tmp_store.initialize()
     try:
-        assert await tmp_store.schema_version() == 23 == len(MIGRATIONS)
+        assert await tmp_store.schema_version() == 24 == len(MIGRATIONS)
     finally:
         await tmp_store.close()
 
@@ -944,7 +945,7 @@ async def test_v14_migration_upgrades_real_v13_database(
     upgraded = RoastStore(db_path)
     await upgraded.initialize()
     try:
-        assert await upgraded.schema_version() == 23
+        assert await upgraded.schema_version() == 24
         assert await upgraded.read_run("run-1") is not None
         assert "bean_sourcing_attempts" in await fetch_names(upgraded, "table")
         assert "idx_bean_sourcing_attempt_expiry" in await fetch_names(upgraded, "index")
@@ -973,7 +974,7 @@ async def test_v15_migration_adds_catalogue_counts_to_real_v14_database(
     upgraded = RoastStore(db_path)
     await upgraded.initialize()
     try:
-        assert await upgraded.schema_version() == 23 == len(MIGRATIONS)
+        assert await upgraded.schema_version() == 24 == len(MIGRATIONS)
         row = await fetch_one(
             upgraded,
             "SELECT catalogue_discovered_count, catalogue_extracted_count"
@@ -1030,7 +1031,7 @@ async def test_v16_migration_adds_nullable_d96_trace_to_real_v15_database(
     upgraded = RoastStore(db_path)
     await upgraded.initialize()
     try:
-        assert await upgraded.schema_version() == 23 == len(MIGRATIONS)
+        assert await upgraded.schema_version() == 24 == len(MIGRATIONS)
         [point] = await upgraded.read_telemetry_points("run-1")
         assert point.post_fc_recovery_enabled is None
         assert point.post_fc_heat_authority_state is None
@@ -1067,7 +1068,7 @@ async def test_v17_migration_preserves_historical_event_ids_and_index(
     upgraded = RoastStore(db_path)
     await upgraded.initialize()
     try:
-        assert await upgraded.schema_version() == 23 == len(MIGRATIONS)
+        assert await upgraded.schema_version() == 24 == len(MIGRATIONS)
         assert (
             await fetch_one(upgraded, "SELECT id FROM roast_events WHERE run_id = 'run-1'")
             == historical
@@ -1335,6 +1336,7 @@ from roastpilot_agent.models import (  # noqa: E402
     DropReason,
     FaultLeaseClosureProvenance,
     FaultLeaseStatus,
+    LogManifest,
     OperatorAction,
     PostFcHeatAuthorityState,
     ReferenceLandmarks,
@@ -2245,6 +2247,154 @@ async def test_complete_run_finalizes_fields(tmp_store: RoastStore) -> None:
         assert row[2] is not None
         assert row[3] == "/logs/run-1"
         assert '"ready": true' in str(row[4])
+    finally:
+        await tmp_store.close()
+
+
+def _manifest(log_dir: str = "/logs/fault") -> LogManifest:
+    return LogManifest(
+        log_dir=log_dir,
+        jsonl_path=f"{log_dir}/roast.jsonl",
+        csv_path=f"{log_dir}/roast.csv",
+        summary_path=f"{log_dir}/summary.json",
+        ready=True,
+        note="ok",
+    )
+
+
+@pytest.mark.asyncio
+async def test_faulted_run_export_is_attached_after_close_and_read_back(
+    tmp_store: RoastStore,
+) -> None:
+    """#1150: a closed faulted run gets its export beside the immutable row,
+    and the run detail reads it back; the roast_runs row itself is unchanged."""
+    await seeded_store(tmp_store)
+    try:
+        await tmp_store.complete_run(
+            run_id="run-1", outcome="faulted", agent_phase=RoastPhase.FAULTED
+        )
+        assert await tmp_store.attach_faulted_run_export("run-1", _manifest())
+        detail = await tmp_store.read_run("run-1")
+        assert detail is not None and detail.export_manifest == _manifest()
+        row = await fetch_one(
+            tmp_store, "SELECT log_dir, export_manifest_json FROM roast_runs WHERE id = 'run-1'"
+        )
+        assert row[0] is None and row[1] is None
+    finally:
+        await tmp_store.close()
+
+
+@pytest.mark.asyncio
+async def test_v24_upgrade_keeps_a_closed_faulted_run_and_allows_its_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1150: upgrading a real v23 database leaves an existing closed faulted
+    run untouched, and its export can then be attached (the 2 Dec Pi case)."""
+    db = tmp_path / "v23.sqlite3"
+    monkeypatch.setattr(store_module, "MIGRATIONS", MIGRATIONS[:23])
+    old = RoastStore(db_path=db)
+    await seeded_store(old)
+    await old.complete_run(
+        run_id="run-1",
+        outcome="faulted",
+        agent_phase=RoastPhase.FAULTED,
+        fault_reason="environment temperature 241.0 °C exceeds the hard ceiling 240.0 °C",
+    )
+    assert await old.schema_version() == 23
+    await old.close()
+    monkeypatch.setattr(store_module, "MIGRATIONS", MIGRATIONS)
+    upgraded = RoastStore(db_path=db)
+    await upgraded.initialize()
+    try:
+        assert await upgraded.schema_version() == 24 == len(MIGRATIONS)
+        before = await upgraded.read_run("run-1")
+        assert before is not None and before.export_manifest is None
+        assert before.fault_reason is not None and "241.0" in before.fault_reason
+        assert await upgraded.attach_faulted_run_export("run-1", _manifest())
+        after = await upgraded.read_run("run-1")
+        assert after is not None and after.export_manifest == _manifest()
+        assert after.outcome == "faulted" and after.completed_at_utc == before.completed_at_utc
+    finally:
+        await upgraded.close()
+
+
+@pytest.mark.asyncio
+async def test_faulted_run_export_needs_the_faulted_outcome(tmp_store: RoastStore) -> None:
+    """#1150: a completed run whose own export failed gets nothing attached;
+    only a faulted run is eligible."""
+    await seeded_store(tmp_store)
+    try:
+        await tmp_store.complete_run(
+            run_id="run-1", outcome="completed", agent_phase=RoastPhase.COMPLETE
+        )
+        assert not await tmp_store.attach_faulted_run_export("run-1", _manifest())
+        detail = await tmp_store.read_run("run-1")
+        assert detail is not None and detail.export_manifest is None
+    finally:
+        await tmp_store.close()
+
+
+@pytest.mark.asyncio
+async def test_faulted_run_with_its_own_manifest_keeps_it(tmp_store: RoastStore) -> None:
+    """#1150: a faulted run already carrying its own manifest gets nothing
+    attached, and its own manifest is what the detail reads even if a side
+    row exists."""
+    await seeded_store(tmp_store)
+    try:
+        await tmp_store.complete_run(
+            run_id="run-1",
+            outcome="faulted",
+            agent_phase=RoastPhase.FAULTED,
+            log_dir="/logs/own",
+            export_manifest=_manifest("/logs/own").model_dump(mode="json"),
+        )
+        assert not await tmp_store.attach_faulted_run_export("run-1", _manifest("/logs/side"))
+        await tmp_store.connection.execute(
+            "INSERT INTO faulted_run_exports (run_id, log_dir, export_manifest_json,"
+            " recorded_at_utc) VALUES ('run-1', '/logs/side', ?, '2026-12-03T00:00:00+00:00')",
+            (_manifest("/logs/side").model_dump_json(),),
+        )
+        await tmp_store.connection.commit()
+        detail = await tmp_store.read_run("run-1")
+        assert detail is not None and detail.export_manifest == _manifest("/logs/own")
+    finally:
+        await tmp_store.close()
+
+
+@pytest.mark.asyncio
+async def test_faulted_run_export_first_write_wins(tmp_store: RoastStore) -> None:
+    """#1150: a second attach does not replace the first export."""
+    await seeded_store(tmp_store)
+    try:
+        await tmp_store.complete_run(
+            run_id="run-1", outcome="faulted", agent_phase=RoastPhase.FAULTED
+        )
+        assert await tmp_store.attach_faulted_run_export("run-1", _manifest("/logs/a"))
+        assert not await tmp_store.attach_faulted_run_export("run-1", _manifest("/logs/b"))
+        detail = await tmp_store.read_run("run-1")
+        assert detail is not None and detail.export_manifest == _manifest("/logs/a")
+    finally:
+        await tmp_store.close()
+
+
+@pytest.mark.asyncio
+async def test_faulted_run_export_is_refused_for_ineligible_runs(tmp_store: RoastStore) -> None:
+    """#1150: nothing is attached to an open run, a completed run, or a run
+    that already carries its own manifest."""
+    await seeded_store(tmp_store)
+    try:
+        assert not await tmp_store.attach_faulted_run_export("run-1", _manifest())  # still open
+        assert not await tmp_store.attach_faulted_run_export("missing", _manifest())
+        await tmp_store.complete_run(
+            run_id="run-1",
+            outcome="completed",
+            agent_phase=RoastPhase.COMPLETE,
+            log_dir="/logs/own",
+            export_manifest=_manifest("/logs/own").model_dump(mode="json"),
+        )
+        assert not await tmp_store.attach_faulted_run_export("run-1", _manifest())
+        detail = await tmp_store.read_run("run-1")
+        assert detail is not None and detail.export_manifest == _manifest("/logs/own")
     finally:
         await tmp_store.close()
 
@@ -11613,7 +11763,7 @@ async def test_v22_upgrade_preserves_all_v21_state(
     new = RoastStore(path)
     try:
         await new.initialize()
-        assert await new.schema_version() == 23
+        assert await new.schema_version() == 24
         assert [await fetch_one(new, "SELECT * FROM " + table) for table in tables] == before
         assert await fetch_one(new, "SELECT COUNT(*) FROM start_attempt_hold") == (0,)
     finally:

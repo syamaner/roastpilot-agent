@@ -9177,12 +9177,15 @@ async def test_completion_export_failure_still_completes(store: RoastStore) -> N
 
 @pytest.mark.asyncio
 async def test_tick_once_after_finalize_is_idempotent(store: RoastStore) -> None:
-    service, _mcp, clock, run_id = await _drive_live_to_cooling(store, exporter_ok=True)
+    service, mcp, clock, run_id = await _drive_live_to_cooling(store, exporter_ok=True)
     await service.submit_operator_action(
         run_id, OperatorActionRequest(action=OperatorAction.STOP_COOLING)
     )
     assert await _tick(service, clock)  # finalizes
     assert await _tick(service, clock)  # already finalized → still True, no double complete
+    # #1150: a completed run exports once, at completion; the faulted-run
+    # export after the close never runs for it.
+    assert mcp.commands().count("export_roast_log") == 1
 
 
 @pytest.mark.asyncio
@@ -9342,7 +9345,9 @@ async def test_acknowledge_fault_is_audit_only_issues_no_mcp_write(store: RoastS
     assert ack.result == "accepted"
     assert await _tick(service, clock)  # finalises this tick
     # The command trace is UNCHANGED by the ack — no roaster write, no second e-stop.
-    assert mcp.commands() == commands_before_ack
+    # #1150: the only new call is the post-close roast-log export, a diagnostic
+    # file write that commands nothing on the roaster.
+    assert mcp.commands() == [*commands_before_ack, "export_roast_log"]
     final = await store.read_run(run_id)
     assert final is not None and final.outcome == "faulted"
 
@@ -9383,6 +9388,111 @@ async def test_acknowledge_fault_stops_cooling_then_reads_matching_safe_zero(
         and event.source is RoastEventSource.OPERATOR
         and event.payload == {"outcome": "confirmed"}
         for event in evaluations.events
+    )
+
+
+@pytest.mark.asyncio
+async def test_acknowledged_fault_exports_the_roast_log_after_the_close(
+    store: RoastStore,
+) -> None:
+    """#1150: once the faulted run is durably closed, its roast log is
+    exported and the run detail carries the manifest (downloads enabled)."""
+    from roastpilot_agent.mcp_client import ExportRoastLogResult
+
+    service, mcp, clock, run_id = await _faulted_live_service(
+        store,
+        states=[
+            _fault_ack_state(cooling_on=True, fan_level_percent=100),
+            _fault_ack_state(cooling_on=True, fan_level_percent=100),
+            _fault_ack_state(cooling_on=False),
+        ],
+    )
+    mcp.export_result = ExportRoastLogResult(
+        session_id="session-1",
+        log_dir="logs/session-1",
+        jsonl_path="logs/session-1/roast.jsonl",
+        csv_path="logs/session-1/roast.csv",
+        summary_path="logs/session-1/summary.json",
+        ready=True,
+        note="ok",
+    )
+    await service.submit_operator_action(run_id, _d212_request(service))
+
+    assert await _tick(service, clock)
+    commands = mcp.commands()
+    assert commands.index("stop_cooling") < commands.index("export_roast_log")
+    final = await store.read_run(run_id)
+    assert final is not None and final.outcome == "faulted"
+    assert final.completed_at_utc is not None
+    assert final.export_manifest is not None
+    assert final.export_manifest.summary_path == "logs/session-1/summary.json"
+
+
+@pytest.mark.asyncio
+async def test_unstorable_faulted_run_export_leaves_the_fault_closed(
+    store: RoastStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1150: if storing the export fails after a good export, the failure is
+    logged and dropped; the run stays closed as faulted without a manifest."""
+    from roastpilot_agent.mcp_client import ExportRoastLogResult
+
+    service, mcp, clock, run_id = await _faulted_live_service(
+        store,
+        states=[
+            _fault_ack_state(cooling_on=True, fan_level_percent=100),
+            _fault_ack_state(cooling_on=True, fan_level_percent=100),
+            _fault_ack_state(cooling_on=False),
+        ],
+    )
+    mcp.export_result = ExportRoastLogResult(
+        session_id="session-1",
+        log_dir="logs/session-1",
+        jsonl_path="logs/session-1/roast.jsonl",
+        csv_path="logs/session-1/roast.csv",
+        summary_path="logs/session-1/summary.json",
+        ready=True,
+        note="ok",
+    )
+
+    async def broken_attach(run_id: str, manifest: object) -> bool:
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(store, "attach_faulted_run_export", broken_attach)
+    await service.submit_operator_action(run_id, _d212_request(service))
+
+    assert await _tick(service, clock)
+    final = await store.read_run(run_id)
+    assert final is not None and final.outcome == "faulted"
+    assert final.completed_at_utc is not None
+    assert final.export_manifest is None
+
+
+@pytest.mark.asyncio
+async def test_failed_faulted_run_export_leaves_the_fault_closed(store: RoastStore) -> None:
+    """#1150: a failing export after the close is logged and dropped; the run
+    is still closed as faulted and the acknowledgement still confirmed."""
+    service, mcp, clock, run_id = await _faulted_live_service(
+        store,
+        states=[
+            _fault_ack_state(cooling_on=True, fan_level_percent=100),
+            _fault_ack_state(cooling_on=True, fan_level_percent=100),
+            _fault_ack_state(cooling_on=False),
+        ],
+    )
+    assert mcp.export_result is None  # the fake raises on export
+    await service.submit_operator_action(run_id, _d212_request(service))
+
+    assert await _tick(service, clock)
+    assert "export_roast_log" in mcp.commands()
+    final = await store.read_run(run_id)
+    assert final is not None and final.outcome == "faulted"
+    assert final.completed_at_utc is not None
+    assert final.export_manifest is None
+    timeline = await store.read_timeline(run_id)
+    assert any(
+        event.kind is RoastEventKind.FAULT_ACKNOWLEDGEMENT_EXECUTED
+        and event.payload == {"outcome": "confirmed"}
+        for event in timeline.events
     )
 
 
