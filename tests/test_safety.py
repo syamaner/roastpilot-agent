@@ -134,6 +134,93 @@ def test_ceilings_are_strict_bounds(policy: SafetyPolicy, bean: float, env: floa
     assert evaluation.verdict is SafetyVerdict.ALLOW
 
 
+@pytest.mark.parametrize(
+    ("bean", "env", "rule"),
+    [(200.0, 241.0, "max_env_temp_after_drop"), (231.0, 220.0, "max_bean_temp_after_drop")],
+)
+def test_ceiling_after_drop_with_heat_off_is_recorded_not_stopped(
+    policy: SafetyPolicy, bean: float, env: float, rule: str
+) -> None:
+    """#1149: in cooling with heat exactly 0 %, a ceiling breach is the empty
+    drum overshooting. It is recorded (distinct rule, breach in the reason)
+    and does not emergency-stop a finished roast."""
+    evaluation = policy.evaluate_telemetry(
+        phase=RoastPhase.COOLING,
+        bean_temp_c=bean,
+        env_temp_c=env,
+        t0_confirmed=True,
+        heat_level_percent=0,
+    )
+    assert evaluation.verdict is SafetyVerdict.ALLOW
+    assert evaluation.rule == rule
+    assert "exceeds the hard ceiling" in evaluation.reason
+    assert "after the drop" in evaluation.reason
+    assert evaluation.adjusted_heat is None
+    assert evaluation.adjusted_fan is None
+
+
+@pytest.mark.parametrize("heat", [1, 55, 100, None])
+@pytest.mark.parametrize(
+    ("bean", "env", "rule"), [(200.0, 241.0, "max_env_temp"), (231.0, 220.0, "max_bean_temp")]
+)
+def test_ceiling_after_drop_with_heat_on_or_unknown_still_stops(
+    policy: SafetyPolicy, heat: int | None, bean: float, env: float, rule: str
+) -> None:
+    """#1149: only heat known to be exactly 0 % relaxes the post-drop ceiling.
+    Any heat above 0 %, or an unknown heat, keeps the emergency stop."""
+    evaluation = policy.evaluate_telemetry(
+        phase=RoastPhase.COOLING,
+        bean_temp_c=bean,
+        env_temp_c=env,
+        t0_confirmed=True,
+        heat_level_percent=heat,
+    )
+    assert evaluation.verdict is SafetyVerdict.EMERGENCY_STOP
+    assert evaluation.rule == rule
+
+
+@pytest.mark.parametrize("phase", [p for p in RoastPhase if p is not RoastPhase.COOLING])
+@pytest.mark.parametrize(
+    ("bean", "env", "rule"), [(200.0, 241.0, "max_env_temp"), (231.0, 220.0, "max_bean_temp")]
+)
+def test_ceiling_with_heat_off_outside_cooling_still_stops(
+    policy: SafetyPolicy, phase: RoastPhase, bean: float, env: float, rule: str
+) -> None:
+    """#1149: heat 0 % relaxes nothing before the drop. Every phase other
+    than cooling keeps the emergency stop at the unchanged ceiling."""
+    evaluation = policy.evaluate_telemetry(
+        phase=phase, bean_temp_c=bean, env_temp_c=env, t0_confirmed=True, heat_level_percent=0
+    )
+    assert evaluation.verdict is SafetyVerdict.EMERGENCY_STOP
+    assert evaluation.rule == rule
+
+
+def test_non_finite_after_drop_with_heat_off_still_faults(policy: SafetyPolicy) -> None:
+    """#1149: the post-drop relaxation sits below the non-finite fence."""
+    evaluation = policy.evaluate_telemetry(
+        phase=RoastPhase.COOLING,
+        bean_temp_c=float("nan"),
+        env_temp_c=241.0,
+        t0_confirmed=True,
+        heat_level_percent=0,
+    )
+    assert evaluation.verdict is SafetyVerdict.FAULT
+    assert evaluation.rule == "non_finite_telemetry"
+
+
+def test_post_drop_ceilings_are_still_strict_bounds(policy: SafetyPolicy) -> None:
+    """#1149: at exactly the ceiling there is no breach to record."""
+    evaluation = policy.evaluate_telemetry(
+        phase=RoastPhase.COOLING,
+        bean_temp_c=230.0,
+        env_temp_c=240.0,
+        t0_confirmed=True,
+        heat_level_percent=0,
+    )
+    assert evaluation.verdict is SafetyVerdict.ALLOW
+    assert evaluation.rule == "all_clear"
+
+
 def test_pre_t0_overrun_default_severity_is_recovery(policy: SafetyPolicy) -> None:
     evaluation = policy.evaluate_telemetry(
         phase=RoastPhase.PREHEATING, bean_temp_c=200.1, env_temp_c=210.0, t0_confirmed=False

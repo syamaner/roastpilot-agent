@@ -237,6 +237,7 @@ class SafetyPolicy:
         bean_temp_c: float,
         env_temp_c: float,
         t0_confirmed: bool,
+        heat_level_percent: int | None = None,
     ) -> SafetyEvaluation:
         """Apply the temperature rule set to a telemetry reading (E3-S1).
 
@@ -248,6 +249,26 @@ class SafetyPolicy:
         the verdict is RECOVERY or FAULT per ``pre_t0_overrun_severity``.
         Limits are strict: a finite reading exactly at a ceiling does not trip
         it.
+
+        #1149: after the drop (``cooling``) with heat known to be exactly 0 %,
+        a ceiling breach is the hot, empty drum overshooting with nothing left
+        to stop. It is recorded as an ALLOW carrying a distinct
+        ``*_after_drop`` rule and the breach in its reason, instead of an
+        emergency stop that would fault a finished roast. Every other case,
+        including ``cooling`` with heat above 0 % or heat unknown (``None``),
+        keeps the emergency stop. The ceiling values are unchanged.
+
+        Args:
+            phase: The agent phase the reading belongs to.
+            bean_temp_c: Bean probe reading in °C.
+            env_temp_c: Environment probe reading in °C.
+            t0_confirmed: Whether the debounced charge (T0) is confirmed.
+            heat_level_percent: The heat level the roaster is known to be at,
+                or ``None`` when unknown. Only an exact 0 in ``cooling``
+                changes behaviour.
+
+        Returns:
+            The first rule in severity order that applies.
         """
         limits = self._limits
         if not math.isfinite(bean_temp_c) or not math.isfinite(env_temp_c):
@@ -261,7 +282,18 @@ class SafetyPolicy:
                     f"— heat 0 %, fan {limits.overrun_safe_fan_percent} %"
                 ),
             )
+        heat_off_after_drop = phase is RoastPhase.COOLING and heat_level_percent == 0
         if bean_temp_c > limits.max_bean_temp_c:
+            if heat_off_after_drop:
+                return SafetyEvaluation(
+                    rule="max_bean_temp_after_drop",
+                    verdict=SafetyVerdict.ALLOW,
+                    reason=(
+                        f"bean temperature {bean_temp_c:.1f} °C exceeds the hard ceiling "
+                        f"{limits.max_bean_temp_c:.1f} °C after the drop with heat already "
+                        "0 %: recorded, no emergency stop"
+                    ),
+                )
             return SafetyEvaluation(
                 rule="max_bean_temp",
                 verdict=SafetyVerdict.EMERGENCY_STOP,
@@ -271,6 +303,16 @@ class SafetyPolicy:
                 ),
             )
         if env_temp_c > limits.max_env_temp_c:
+            if heat_off_after_drop:
+                return SafetyEvaluation(
+                    rule="max_env_temp_after_drop",
+                    verdict=SafetyVerdict.ALLOW,
+                    reason=(
+                        f"environment temperature {env_temp_c:.1f} °C exceeds the hard ceiling "
+                        f"{limits.max_env_temp_c:.1f} °C after the drop with heat already "
+                        "0 %: recorded, no emergency stop"
+                    ),
+                )
             return SafetyEvaluation(
                 rule="max_env_temp",
                 verdict=SafetyVerdict.EMERGENCY_STOP,

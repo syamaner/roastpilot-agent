@@ -5832,6 +5832,11 @@ class RoastController:
             # The real debounced confirmation (E4-S3) — replaces the E4-S2
             # phase-identity proxy per the safety-reviewer carry-forward.
             t0_confirmed=self._t0_confirmed,
+            # #1149: the driver-applied heat mirror. After a drop it holds the
+            # drop result's applied heat (0 % on the real drivers); a drop result
+            # that could not be parsed leaves the pre-drop value, so the ceiling
+            # stays an emergency stop.
+            heat_level_percent=self._current_heat,
         )
 
     async def _act_on_safety(
