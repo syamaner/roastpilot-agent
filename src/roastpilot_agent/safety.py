@@ -70,6 +70,15 @@ class SafetyEvaluation(BaseModel):
     reason: str = Field(min_length=1)
 
 
+#: #1149: rule names for a hard-ceiling breach recorded (ALLOW) after a drop
+#: that proved heat is off, instead of an emergency stop.
+MAX_BEAN_TEMP_AFTER_DROP_RULE = "max_bean_temp_after_drop"
+MAX_ENV_TEMP_AFTER_DROP_RULE = "max_env_temp_after_drop"
+POST_DROP_CEILING_RULES: frozenset[str] = frozenset(
+    {MAX_BEAN_TEMP_AFTER_DROP_RULE, MAX_ENV_TEMP_AFTER_DROP_RULE}
+)
+
+
 COMMAND_PHASE_MATRIX: dict[RoastCommand, frozenset[RoastPhase]] = {
     # A session may only be started while idle (the API returns 409 on an
     # active run) or during the starting handshake itself.
@@ -285,13 +294,19 @@ class SafetyPolicy:
         heat_off_after_drop = phase is RoastPhase.COOLING and heat_level_percent == 0
         if bean_temp_c > limits.max_bean_temp_c:
             if heat_off_after_drop:
+                also_env = (
+                    f"; environment temperature {env_temp_c:.1f} °C also exceeds "
+                    f"{limits.max_env_temp_c:.1f} °C"
+                    if env_temp_c > limits.max_env_temp_c
+                    else ""
+                )
                 return SafetyEvaluation(
-                    rule="max_bean_temp_after_drop",
+                    rule=MAX_BEAN_TEMP_AFTER_DROP_RULE,
                     verdict=SafetyVerdict.ALLOW,
                     reason=(
                         f"bean temperature {bean_temp_c:.1f} °C exceeds the hard ceiling "
                         f"{limits.max_bean_temp_c:.1f} °C after the drop with heat already "
-                        "0 %: recorded, no emergency stop"
+                        f"0 %{also_env}: recorded, no emergency stop"
                     ),
                 )
             return SafetyEvaluation(
@@ -305,7 +320,7 @@ class SafetyPolicy:
         if env_temp_c > limits.max_env_temp_c:
             if heat_off_after_drop:
                 return SafetyEvaluation(
-                    rule="max_env_temp_after_drop",
+                    rule=MAX_ENV_TEMP_AFTER_DROP_RULE,
                     verdict=SafetyVerdict.ALLOW,
                     reason=(
                         f"environment temperature {env_temp_c:.1f} °C exceeds the hard ceiling "

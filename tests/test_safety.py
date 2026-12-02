@@ -21,6 +21,7 @@ from roastpilot_agent.models import (
 from roastpilot_agent.safety import (
     COMMAND_PHASE_MATRIX,
     OPERATOR_ACTION_COMMAND,
+    POST_DROP_CEILING_RULES,
     SafetyEvaluation,
     SafetyPolicy,
     SafetyVerdict,
@@ -193,6 +194,29 @@ def test_ceiling_with_heat_off_outside_cooling_still_stops(
     )
     assert evaluation.verdict is SafetyVerdict.EMERGENCY_STOP
     assert evaluation.rule == rule
+
+
+def test_post_drop_rule_names_are_the_published_constants() -> None:
+    """#1149: the controller keys its one-time alert on these constants."""
+    assert (
+        frozenset({"max_bean_temp_after_drop", "max_env_temp_after_drop"})
+        == POST_DROP_CEILING_RULES
+    )
+
+
+def test_post_drop_reason_names_both_breaches(policy: SafetyPolicy) -> None:
+    """#1149 review (low): when both probes are over, the recorded reason keeps
+    the env breach that the bean branch would otherwise hide."""
+    evaluation = policy.evaluate_telemetry(
+        phase=RoastPhase.COOLING,
+        bean_temp_c=231.0,
+        env_temp_c=245.0,
+        t0_confirmed=True,
+        heat_level_percent=0,
+    )
+    assert evaluation.rule == "max_bean_temp_after_drop"
+    assert "231.0" in evaluation.reason
+    assert "environment temperature 245.0" in evaluation.reason
 
 
 def test_non_finite_after_drop_with_heat_off_still_faults(policy: SafetyPolicy) -> None:
