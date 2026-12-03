@@ -107,6 +107,8 @@ class FakeMCPClient:
         self._fault_acknowledgement_states = list(fault_acknowledgement_states or [])
         self._fault_acknowledgement_stop_results = list(fault_acknowledgement_stop_results or [])
         self._latest_fault_session_id: str | None = "session-1"
+        #: #1150: set by a successful ``start_session``; ``None`` until then.
+        self.run_started_session_override: str | None = None
 
     async def read_telemetry(self) -> RoastTelemetry | None:
         self._log.append("read")
@@ -127,6 +129,8 @@ class FakeMCPClient:
                 {"recording_origin": recording_origin, "recording_roast_num": recording_roast_num},
             )
         )
+        # #1150: a successful Start confirms this run's own session.
+        self.run_started_session_override = self._latest_fault_session_id
 
     async def set_targets(self, *, heat_percent: int, fan_percent: int) -> None:
         self._log.append("set_targets")
@@ -171,6 +175,11 @@ class FakeMCPClient:
     def latest_fault_session_id(self) -> str | None:
         """Return the scripted current-session identity for fault acknowledgement."""
         return self._latest_fault_session_id
+
+    @property
+    def run_started_session_id(self) -> str | None:
+        """Return the session this run's own Start confirmed (#1150)."""
+        return self.run_started_session_override
 
     async def read_session_presence(self) -> SessionPresence:
         """Refuse no-session clearance unless a test supplies the new proof."""

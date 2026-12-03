@@ -294,6 +294,11 @@ class FaultAcknowledgementControl(Protocol):
         """Return the current-run session identity, or ``None`` when unknown."""
         ...
 
+    @property
+    def run_started_session_id(self) -> str | None:
+        """Return the MCP session this run's own Start confirmed, or ``None`` (#1150)."""
+        ...
+
     async def read_fault_acknowledgement_state(self, session_id: str) -> FaultAcknowledgementState:
         """Read the exact session state required for acknowledgement."""
         ...
@@ -2712,9 +2717,20 @@ class RoastRunner:
         self._fault_acknowledgement_command_generation = None
         if close_generation is not None:
             self._controller.release_fault_acknowledgement_close(close_generation)
-        if phase is RoastPhase.FAULTED and self._fault_acknowledged and session_id is not None:
-            # #1150: remember the closed run's own MCP session; the export runs
-            # after the run loop ends, outside every tick and its deadline.
+        started_session_id = (
+            None
+            if self._fault_acknowledgement is None
+            else self._fault_acknowledgement.run_started_session_id
+        )
+        if (
+            phase is RoastPhase.FAULTED
+            and self._fault_acknowledged
+            and session_id is not None
+            and session_id == started_session_id
+        ):
+            # #1150: remember the closed run's own MCP session (the one its own
+            # Start confirmed, never just the adapter's latest); the export
+            # runs after the run loop ends, outside every tick and deadline.
             self._closed_fault_export_session_id = session_id
         return True
 

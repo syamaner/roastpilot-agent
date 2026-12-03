@@ -550,6 +550,11 @@ class ReplayRoasterControl(RecordingReplayControl):
         """Replay has no live MCP session identity for fault acknowledgement."""
         return None
 
+    @property
+    def run_started_session_id(self) -> None:
+        """Replay starts no MCP session (#1150)."""
+        return None
+
     async def read_session_presence(self) -> SessionPresence:
         """Refuse live no-session proof because replay has no MCP child."""
         raise RuntimeError("replay has no live MCP session-presence proof")

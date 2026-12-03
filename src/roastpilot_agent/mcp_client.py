@@ -1499,6 +1499,16 @@ class RoasterControlAdapter:
             return state.session_id
         return self._started_session_id
 
+    @property
+    def run_started_session_id(self) -> str | None:
+        """Return the MCP session this run's own Start confirmed (#1150).
+
+        Unlike :attr:`latest_fault_session_id`, this never follows telemetry
+        to a later or earlier session: it is set only by a successful Start
+        and cleared before each new run.
+        """
+        return self._started_session_id
+
     def reset_session_identity_for_new_run(self) -> None:
         """Clear cached session identity before a new Agent run is published.
 

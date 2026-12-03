@@ -4652,9 +4652,13 @@ async def test_adapter_reset_discards_start_result_identity_before_first_telemet
     await adapter.start_session()
     assert adapter.latest_fault_session_id == "prior-start-session"
 
+    assert adapter.run_started_session_id == "prior-start-session"
+
     adapter.reset_session_identity_for_new_run()
 
     assert adapter.latest_fault_session_id is None
+    # #1150: the run's own started session is cleared with it.
+    assert adapter.run_started_session_id is None
 
 
 @pytest.mark.asyncio

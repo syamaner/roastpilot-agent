@@ -9592,6 +9592,35 @@ async def test_unconfirmed_fault_acknowledgement_exports_nothing(
     assert final is not None and final.export_manifest is None
 
 
+@pytest.mark.parametrize("own_session", [None, "this-run-session"])
+@pytest.mark.asyncio
+async def test_acknowledgement_on_a_session_this_run_did_not_start_exports_nothing(
+    store: RoastStore, own_session: str | None
+) -> None:
+    """#1150 re-review: the acknowledgement proof follows the adapter's latest
+    session, which can be an earlier run's (for example after this run's Start
+    failed). Only the session this run's own Start confirmed is exported."""
+    service, mcp, clock, run_id = await _faulted_live_service(
+        store,
+        states=[
+            _fault_ack_state(cooling_on=True, fan_level_percent=100),
+            _fault_ack_state(cooling_on=True, fan_level_percent=100),
+            _fault_ack_state(cooling_on=False),
+        ],
+    )
+    mcp.export_result = _export_result_for("session-1")
+    mcp.run_started_session_override = own_session
+    await service.submit_operator_action(run_id, _d212_request(service))
+
+    assert await _tick(service, clock)
+    assert service.runner is not None
+    await service.runner.export_closed_faulted_run()
+
+    assert "export_roast_log" not in mcp.commands()
+    final = await store.read_run(run_id)
+    assert final is not None and final.export_manifest is None
+
+
 @pytest.mark.asyncio
 async def test_failed_faulted_run_export_leaves_the_fault_closed(store: RoastStore) -> None:
     """#1150: a failing export after the close is logged and dropped; the run
