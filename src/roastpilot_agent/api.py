@@ -1226,6 +1226,9 @@ class RoastRunner:
         self._fault_acknowledgement_epoch: int | None = None
         self._fault_acknowledgement_command_generation: int | None = None
         self._fault_acknowledgement_session_id: str | None = None
+        # #1150: the MCP session of a faulted run whose acknowledgement was
+        # confirmed; its roast log is exported once the run loop has ended.
+        self._closed_fault_export_session_id: str | None = None
         self._d212_acknowledgement_requested = False
         self._admitted_emergency_stops = 0
         self._emergency_stop_since_last_drain = False
@@ -1624,6 +1627,7 @@ class RoastRunner:
         )
         self._scheduler = scheduler
         await scheduler.run()
+        await self.export_closed_faulted_run()
 
     async def _tick_step(self) -> None:
         if await self.tick_once() and self._scheduler is not None:
@@ -2708,27 +2712,39 @@ class RoastRunner:
         self._fault_acknowledgement_command_generation = None
         if close_generation is not None:
             self._controller.release_fault_acknowledgement_close(close_generation)
-        if phase is RoastPhase.FAULTED:
-            # #1150: only after the faulted run is durably closed, so this
-            # diagnostic export never sits inside the acknowledgement path.
-            await self._attach_faulted_run_export()
+        if phase is RoastPhase.FAULTED and self._fault_acknowledged and session_id is not None:
+            # #1150: remember the closed run's own MCP session; the export runs
+            # after the run loop ends, outside every tick and its deadline.
+            self._closed_fault_export_session_id = session_id
         return True
 
-    async def _attach_faulted_run_export(self) -> None:
+    async def export_closed_faulted_run(self) -> None:
         """Export a closed faulted run's roast log and attach it (#1150).
 
         A faulted run closes without the completion export, so its detail page
-        had no JSONL / CSV / summary downloads. This runs after the close: the
-        run's outcome and fault are already durable, and any failure here is
-        logged and dropped. It emits no events, because the run's event stream
-        is closed.
+        had no JSONL / CSV / summary downloads. This runs once, after the run
+        loop has ended, and only for a run whose fault acknowledgement was
+        confirmed against its own MCP session. A result for any other session
+        is dropped, and every failure is logged and dropped: the run's outcome
+        and fault are already durable. It emits no events, because the run's
+        event stream is closed.
         """
-        if self._exporter is None:  # pragma: no cover — production wires the adapter exporter
+        session_id = self._closed_fault_export_session_id
+        self._closed_fault_export_session_id = None
+        if session_id is None or self._exporter is None:
             return
         try:
             result = await self._exporter.export_roast_log()
         except Exception:
             _log.warning("faulted run %s: roast-log export failed", self._run_id, exc_info=True)
+            return
+        if result.session_id != session_id:
+            _log.warning(
+                "faulted run %s: roast-log export was for session %s, not %s; dropped",
+                self._run_id,
+                result.session_id,
+                session_id,
+            )
             return
         manifest = LogManifest(
             log_dir=result.log_dir,
