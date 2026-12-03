@@ -20,7 +20,11 @@ import {
 
 import { hasHumanProtection, readHumanProtection } from "@/lib/humanProtection";
 import { api } from "@/lib/api";
-import type { BeanProfileInput, TastingEntryRequest } from "@/lib/types";
+import type {
+  BeanProfileInput,
+  RoastDetail,
+  TastingEntryRequest,
+} from "@/lib/types";
 
 export const roastKeys = {
   health: ["health"] as const,
@@ -164,6 +168,32 @@ export function useFreshHistoryGate() {
 // stale closure), so polling stops after completion unless a current HUMAN
 // disclosure remains. A completed run's projection can outlive its command
 // authority until the server assigns a replacement runner.
+// #1150 (Codex P2 on PR #1153): a faulted run's roast-log export is attached
+// shortly AFTER the run closes (the runner exports once its loop has ended),
+// and no event announces it. A detail read in that gap sees completion with a
+// null manifest; without a bounded refresh the downloads would stay disabled
+// until a reload. Keep polling a just-closed faulted run with no manifest for
+// this window after its completion, then stop either way.
+export const FAULTED_EXPORT_POLL_WINDOW_MS = 60_000;
+
+export function awaitingFaultedRunExport(
+  detail: RoastDetail,
+  nowMs: number,
+): boolean {
+  if (
+    detail.outcome !== "faulted" ||
+    detail.export_manifest !== null ||
+    detail.completed_at_utc === null
+  ) {
+    return false;
+  }
+  const completedMs = Date.parse(detail.completed_at_utc);
+  return (
+    Number.isFinite(completedMs) &&
+    nowMs - completedMs < FAULTED_EXPORT_POLL_WINDOW_MS
+  );
+}
+
 export function useRoast(runId: string | null) {
   return useQuery({
     queryKey: roastKeys.detail(runId ?? ""),
@@ -172,7 +202,9 @@ export function useRoast(runId: string | null) {
       const detail = query.state.data;
       if (detail === undefined) return false;
       // A completed run can retain a current disclosure until its runner is replaced.
-      return detail.completed_at_utc === null || hasHumanProtection(readHumanProtection(detail))
+      return detail.completed_at_utc === null ||
+        hasHumanProtection(readHumanProtection(detail)) ||
+        awaitingFaultedRunExport(detail, Date.now())
         ? 5000
         : false;
     },
@@ -193,7 +225,8 @@ export function useTimeline(runId: string | null) {
 export function useTelemetry(runId: string | null, downsample = 1) {
   return useQuery({
     queryKey: roastKeys.telemetry(runId ?? "", downsample),
-    queryFn: runId === null ? skipToken : () => api.telemetry(runId, downsample),
+    queryFn:
+      runId === null ? skipToken : () => api.telemetry(runId, downsample),
   });
 }
 
@@ -242,7 +275,10 @@ export function useBeanProfiles() {
 export function useCreateBeanProfile() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({ input, draftAttemptId }: {
+    mutationFn: ({
+      input,
+      draftAttemptId,
+    }: {
       input: BeanProfileInput;
       draftAttemptId?: string;
     }) => api.createBeanProfile(input, draftAttemptId),
