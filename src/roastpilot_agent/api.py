@@ -294,6 +294,11 @@ class FaultAcknowledgementControl(Protocol):
         """Return the current-run session identity, or ``None`` when unknown."""
         ...
 
+    @property
+    def run_started_session_id(self) -> str | None:
+        """Return the MCP session this run's own Start confirmed, or ``None`` (#1150)."""
+        ...
+
     async def read_fault_acknowledgement_state(self, session_id: str) -> FaultAcknowledgementState:
         """Read the exact session state required for acknowledgement."""
         ...
@@ -1226,6 +1231,9 @@ class RoastRunner:
         self._fault_acknowledgement_epoch: int | None = None
         self._fault_acknowledgement_command_generation: int | None = None
         self._fault_acknowledgement_session_id: str | None = None
+        # #1150: the MCP session of a faulted run whose acknowledgement was
+        # confirmed; its roast log is exported once the run loop has ended.
+        self._closed_fault_export_session_id: str | None = None
         self._d212_acknowledgement_requested = False
         self._admitted_emergency_stops = 0
         self._emergency_stop_since_last_drain = False
@@ -1624,6 +1632,7 @@ class RoastRunner:
         )
         self._scheduler = scheduler
         await scheduler.run()
+        await self.export_closed_faulted_run()
 
     async def _tick_step(self) -> None:
         if await self.tick_once() and self._scheduler is not None:
@@ -2708,7 +2717,65 @@ class RoastRunner:
         self._fault_acknowledgement_command_generation = None
         if close_generation is not None:
             self._controller.release_fault_acknowledgement_close(close_generation)
+        started_session_id = (
+            None
+            if self._fault_acknowledgement is None
+            else self._fault_acknowledgement.run_started_session_id
+        )
+        if (
+            phase is RoastPhase.FAULTED
+            and self._fault_acknowledged
+            and session_id is not None
+            and session_id == started_session_id
+        ):
+            # #1150: remember the closed run's own MCP session (the one its own
+            # Start confirmed, never just the adapter's latest); the export
+            # runs after the run loop ends, outside every tick and deadline.
+            self._closed_fault_export_session_id = session_id
         return True
+
+    async def export_closed_faulted_run(self) -> None:
+        """Export a closed faulted run's roast log and attach it (#1150).
+
+        A faulted run closes without the completion export, so its detail page
+        had no JSONL / CSV / summary downloads. This runs once, after the run
+        loop has ended, and only for a run whose fault acknowledgement was
+        confirmed against its own MCP session. A result for any other session
+        is dropped, and every failure is logged and dropped: the run's outcome
+        and fault are already durable. It emits no events, because the run's
+        event stream is closed.
+        """
+        session_id = self._closed_fault_export_session_id
+        self._closed_fault_export_session_id = None
+        if session_id is None or self._exporter is None:
+            return
+        try:
+            result = await self._exporter.export_roast_log()
+        except Exception:
+            _log.warning("faulted run %s: roast-log export failed", self._run_id, exc_info=True)
+            return
+        if result.session_id != session_id:
+            _log.warning(
+                "faulted run %s: roast-log export was for session %s, not %s; dropped",
+                self._run_id,
+                result.session_id,
+                session_id,
+            )
+            return
+        manifest = LogManifest(
+            log_dir=result.log_dir,
+            jsonl_path=result.jsonl_path,
+            csv_path=result.csv_path,
+            summary_path=result.summary_path,
+            ready=result.ready,
+            note=result.note,
+        )
+        try:
+            await self._store.attach_faulted_run_export(self._run_id, manifest)
+        except Exception:
+            _log.warning(
+                "faulted run %s: could not store the roast-log export", self._run_id, exc_info=True
+            )
 
     async def _export_logs(self) -> LogManifest | None:
         """Export the roast log at completion (step 11). Export is a diagnostic

@@ -547,8 +547,14 @@ async def test_d220_upgrades_v19_terminal_history_without_granting_restart_clear
         await legacy.complete_run(
             run_id="v19-terminal", outcome="completed", agent_phase=RoastPhase.COMPLETE
         )
-        terminal_before = await legacy.read_run("v19-terminal")
+        # #1150: compare the raw row, because today's read_run reads the v24
+        # faulted_run_exports table, which a v19 store does not have yet.
+        async with legacy.connection.execute(
+            "SELECT * FROM roast_runs WHERE id = 'v19-terminal'"
+        ) as cursor:
+            terminal_before = await cursor.fetchone()
         assert terminal_before is not None
+        terminal_before = tuple(terminal_before)
     finally:
         await legacy.close()
 
@@ -575,7 +581,13 @@ async def test_d220_upgrades_v19_terminal_history_without_granting_restart_clear
         )
         assert confirmed.outcome == "confirmed"
         assert confirmed.restart_clearance.state is RestartClearanceState.REQUIRED
-        assert await store.read_run("v19-terminal") == terminal_before
+        async with store.connection.execute(
+            "SELECT * FROM roast_runs WHERE id = 'v19-terminal'"
+        ) as cursor:
+            terminal_after = await cursor.fetchone()
+        assert terminal_after is not None
+        assert tuple(terminal_after)[: len(terminal_before)] == terminal_before
+        assert await store.read_run("v19-terminal") is not None
         async with store.connection.execute(
             "SELECT COUNT(*) FROM operator_actions WHERE run_id IS NULL AND action = ? "
             "AND result = 'accepted'",

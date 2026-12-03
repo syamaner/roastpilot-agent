@@ -329,7 +329,7 @@ async def test_v23_upgrade_keeps_existing_rows_null_and_checks_the_state(
     await old.connection.commit()
     assert await old.schema_version() == 22
     await old.close()
-    monkeypatch.setattr(store_module, "MIGRATIONS", MIGRATIONS)
+    monkeypatch.setattr(store_module, "MIGRATIONS", MIGRATIONS[:23])
     upgraded = RoastStore(db_path=db)
     await upgraded.initialize()
     try:

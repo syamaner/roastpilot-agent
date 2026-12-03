@@ -723,6 +723,19 @@ ALTER TABLE telemetry_snapshots ADD COLUMN fc_anchor_charge_seconds REAL;
 ALTER TABLE telemetry_snapshots ADD COLUMN fc_planned_finish_charge_seconds REAL;
 """
 
+SCHEMA_V24_FAULTED_RUN_EXPORTS = """
+-- #1150: a faulted run's roast-log export, attached after the run is durably
+-- closed. Completed roast_runs rows stay immutable (plan §8), so the manifest
+-- lives beside the row, at most one per run, and only for a faulted run whose
+-- own export_manifest_json is empty. Diagnostic metadata only.
+CREATE TABLE faulted_run_exports (
+  run_id TEXT PRIMARY KEY REFERENCES roast_runs(id),
+  log_dir TEXT NOT NULL,
+  export_manifest_json TEXT NOT NULL,
+  recorded_at_utc TEXT NOT NULL
+);
+"""
+
 _BEAN_SOURCING_LEASE_DURATION = timedelta(minutes=2)
 _BEAN_SOURCING_LEASE_CONFIRMATION = timedelta(seconds=60)
 
@@ -753,6 +766,7 @@ MIGRATIONS: tuple[str, ...] = (
     SCHEMA_V21_CLOSURE_ONLY_RESTART_CLEARANCE,
     SCHEMA_V22_START_ATTEMPT_HOLD,
     SCHEMA_V23_FC_ANCHOR_TRACE,
+    SCHEMA_V24_FAULTED_RUN_EXPORTS,
 )
 
 
@@ -3527,6 +3541,40 @@ class RoastStore:
                 raise RuntimeError(f"no roast_run with id {run_id!r}")
 
     @_bounded(_StorageAccess.SHARED_WRITE)
+    async def attach_faulted_run_export(self, run_id: str, manifest: LogManifest) -> bool:
+        """Attach a roast-log export to a closed faulted run (#1150).
+
+        A faulted run is closed without an export, and its ``roast_runs`` row is
+        then immutable (plan §8). The export is taken after that close and kept
+        in ``faulted_run_exports``; :meth:`read_run` falls back to it. First
+        write wins, and nothing is attached to a run that is not a closed
+        faulted run or that already carries its own manifest.
+
+        Args:
+            run_id: The closed faulted run.
+            manifest: The export the MCP returned for the run's session.
+
+        Returns:
+            ``True`` when the export was attached, ``False`` when it was not
+            eligible or one was already attached.
+        """
+        cursor = await self.connection.execute(
+            "INSERT OR IGNORE INTO faulted_run_exports"
+            " (run_id, log_dir, export_manifest_json, recorded_at_utc)"
+            " SELECT id, ?, ?, ? FROM roast_runs"
+            " WHERE id = ? AND outcome = 'faulted' AND completed_at_utc IS NOT NULL"
+            " AND export_manifest_json IS NULL",
+            (
+                manifest.log_dir,
+                json.dumps(manifest.model_dump(mode="json"), sort_keys=True),
+                _utc_now(),
+                run_id,
+            ),
+        )
+        await self._commit_connection(self.connection)
+        return cursor.rowcount == 1
+
+    @_bounded(_StorageAccess.SHARED_WRITE)
     async def set_ambient(
         self,
         run_id: str,
@@ -4910,9 +4958,13 @@ class RoastStore:
             "SELECT id, agent_phase, profile_json, outcome, started_at_utc,"
             " completed_at_utc, fault_reason, operator_rating, operator_notes,"
             " roasted_weight_grams, corrected_charge_grams, ambient_temp_c,"
-            " ambient_humidity_pct, ambient_pressure_hpa, export_manifest_json,"
+            " ambient_humidity_pct, ambient_pressure_hpa,"
+            # #1150: a faulted run's export is attached beside the immutable row.
+            " COALESCE(roast_runs.export_manifest_json, faulted_run_exports.export_manifest_json)"
+            " AS export_manifest_json,"
             " excluded"
-            " FROM roast_runs WHERE id = ?",
+            " FROM roast_runs LEFT JOIN faulted_run_exports"
+            " ON faulted_run_exports.run_id = roast_runs.id WHERE id = ?",
             (run_id,),
         ) as cursor:
             row = await cursor.fetchone()
