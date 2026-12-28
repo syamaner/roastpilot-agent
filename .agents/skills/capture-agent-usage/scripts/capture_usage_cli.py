@@ -482,20 +482,34 @@ def _close_stdin(process: subprocess.Popen[bytes]) -> None:
 def _write_prompt(process: subprocess.Popen[bytes], prompt: bytes) -> bool:
     """Send bounded transient prompt bytes and report only a fixed success state."""
     assert process.stdin is not None
+    outcome: bool | None = None
     try:
         if process.stdin.write(prompt) != len(prompt):
-            return False
-        flush = getattr(process.stdin, "flush", None)
-        if flush is not None:
-            flush()
+            outcome = False
+        else:
+            flush = getattr(process.stdin, "flush", None)
+            if flush is not None:
+                flush()
+            outcome = True
     except (BrokenPipeError, OSError, ValueError):
-        return False
+        outcome = False
     finally:
-        try:
-            _close_stdin(process)
-        except (OSError, ValueError):
-            return False
-    return True
+        if outcome is None:
+            with suppress(OSError, ValueError):
+                _close_stdin(process)
+    try:
+        _close_stdin(process)
+    except (OSError, ValueError):
+        return False
+    return outcome is True
+
+
+def _run_prompt_writer(process: subprocess.Popen[bytes], prompt: bytes, result: list[bool]) -> None:
+    """Contain every writer-thread failure without exposing transient prompt details."""
+    try:
+        result[0] = _write_prompt(process, prompt)
+    except BaseException:
+        result[0] = False
 
 
 def _terminate_for_deadline(process: subprocess.Popen[bytes], timed_out: threading.Event) -> None:
@@ -1930,7 +1944,8 @@ def run_native_claude_command(arguments: argparse.Namespace) -> int:
         )
         deadline = _start_deadline(process, NATIVE_LAUNCH_TIMEOUT_SECONDS, timed_out)
         writer = threading.Thread(
-            target=lambda: writer_result.__setitem__(0, _write_prompt(process, prompt)),
+            target=_run_prompt_writer,
+            args=(process, prompt, writer_result),
             daemon=True,
         )
         writer.start()
@@ -2082,7 +2097,7 @@ def run_command(arguments: argparse.Namespace) -> int:
         deadline = _start_deadline(process, LAUNCH_TIMEOUT_SECONDS, timed_out)
         writer_result = [False]
         writer = threading.Thread(
-            target=lambda: writer_result.__setitem__(0, _write_prompt(process, prompt)), daemon=True
+            target=_run_prompt_writer, args=(process, prompt, writer_result), daemon=True
         )
         writer.start()
         try:
