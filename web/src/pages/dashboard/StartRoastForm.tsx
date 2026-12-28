@@ -21,7 +21,7 @@
  * authority (the server's `SafetyLimits` + pydantic bounds are).
  */
 
-import { useMemo, useState } from "react";
+import { useId, useMemo, useState } from "react";
 
 import { ApiError } from "@/lib/api";
 import { cn } from "@/lib/cn";
@@ -76,6 +76,7 @@ export function StartRoastForm({
   testRun: controlledTestRun,
   onTestRunChange,
 }: StartRoastFormProps): React.JSX.Element {
+  const testRunHintId = useId();
   const [localTestRun, setLocalTestRun] = useState(false);
   const testRun = controlledTestRun ?? localTestRun;
   const setTestRun = onTestRunChange ?? setLocalTestRun;
@@ -98,6 +99,10 @@ export function StartRoastForm({
     for (const p of profiles) map.set(p.id, p);
     return map;
   }, [profiles]);
+
+  if ((controlledTestRun === undefined) !== (onTestRunChange === undefined)) {
+    throw new Error("testRun and onTestRunChange must be provided together.");
+  }
 
   // Selecting a saved profile FILLS the bean fields and pre-fills the per-roast
   // weight from its default; "" returns to manual entry without wiping the form.
@@ -248,17 +253,20 @@ export function StartRoastForm({
             hint="This roast only — adjustable per roast"
             testIdPrefix="start-roast"
           />
-          <div className="sm:col-span-2">
+          <div className="flex flex-col gap-1 sm:col-span-2">
             <label className="flex items-center gap-2 text-sm">
               <input
                 type="checkbox"
                 data-testid="start-roast-test-run"
                 checked={testRun}
+                disabled={submitting || modal !== null}
+                aria-describedby={testRunHintId}
+                className="h-4 w-4 rounded border-input bg-background accent-roast-coffee"
                 onChange={(event) => setTestRun(event.target.checked)}
               />
               Test run (for example a dry run)
             </label>
-            <p className="mt-1 text-xs text-muted-foreground">
+            <p id={testRunHintId} className="text-xs text-muted-foreground">
               Recorded with this run; cannot be changed after start.
             </p>
           </div>

@@ -611,6 +611,80 @@ describe("StartRoastForm saved first crack (#1135)", () => {
 
 
 describe("E1m form provenance", () => {
+  it.each([
+    { testRun: true },
+    { onTestRunChange: vi.fn() },
+  ])("rejects an incomplete controlled marker pair: %o", (props) => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      expect(() => render(<StartRoastForm onStart={vi.fn()} {...props} />)).toThrow(
+        "testRun and onTestRunChange must be provided together.",
+      );
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
+
+  it("renders a controlled pair and reports explicit choice changes", () => {
+    const onTestRunChange = vi.fn();
+    const { rerender } = render(<StartRoastForm onStart={vi.fn()} testRun={true} onTestRunChange={onTestRunChange} />);
+    const checkbox = screen.getByRole("checkbox", { name: "Test run (for example a dry run)" });
+    expect(checkbox).toBeChecked();
+    fireEvent.click(checkbox);
+    expect(onTestRunChange).toHaveBeenCalledWith(false);
+    rerender(<StartRoastForm onStart={vi.fn()} testRun={false} onTestRunChange={onTestRunChange} />);
+    expect(checkbox).not.toBeChecked();
+  });
+
+  it("locks the captured choice until a pending start rejects", async () => {
+    let rejectStart!: (reason: Error) => void;
+    const onStart = vi.fn((_profile: RoastProfile, _testRun: boolean) => new Promise<unknown>((_resolve, reject) => {
+      rejectStart = reject;
+    }));
+    render(<StartRoastForm onStart={onStart} />);
+    fillMinimum();
+    const checkbox = screen.getByRole("checkbox", { name: "Test run (for example a dry run)" });
+    expect(checkbox).toHaveAccessibleDescription("Recorded with this run; cannot be changed after start.");
+    fireEvent.click(checkbox);
+    fireEvent.submit(screen.getByTestId("start-roast-form"));
+    expect(checkbox).toBeDisabled();
+    expect(checkbox).toBeChecked();
+    expect(onStart).toHaveBeenCalledTimes(1);
+    expect(onStart.mock.calls[0][1]).toBe(true);
+    expect(onStart.mock.calls[0][0]).not.toHaveProperty("test_run");
+    fireEvent.submit(screen.getByTestId("start-roast-form"));
+    expect(onStart).toHaveBeenCalledTimes(1);
+    rejectStart(new Error("pending request rejected"));
+    await screen.findByText("pending request rejected");
+    expect(checkbox).toBeEnabled();
+    expect(checkbox).toBeChecked();
+    fireEvent.click(checkbox);
+    expect(checkbox).not.toBeChecked();
+  });
+
+  it("locks the marker behind the profile modal and retains it after cancel", () => {
+    renderWithLibrary();
+    const checkbox = screen.getByRole("checkbox", { name: "Test run (for example a dry run)" });
+    fireEvent.click(checkbox);
+    fireEvent.click(screen.getByTestId("bean-profile-add-button"));
+    expect(screen.getByTestId("bean-profile-modal")).toBeInTheDocument();
+    expect(checkbox).toBeDisabled();
+    expect(checkbox).toBeChecked();
+    fireEvent.click(screen.getByTestId("bean-profile-cancel"));
+    expect(screen.queryByTestId("bean-profile-modal")).not.toBeInTheDocument();
+    expect(checkbox).toBeEnabled();
+    expect(checkbox).toBeChecked();
+  });
+
+  it("gives each rendered marker hint a unique accessible association", () => {
+    render(<><StartRoastForm onStart={vi.fn()} /><StartRoastForm onStart={vi.fn()} /></>);
+    const checkboxes = screen.getAllByTestId("start-roast-test-run");
+    expect(checkboxes[0].getAttribute("aria-describedby")).not.toBe(checkboxes[1].getAttribute("aria-describedby"));
+    for (const checkbox of checkboxes) {
+      expect(checkbox).toHaveAccessibleDescription("Recorded with this run; cannot be changed after start.");
+    }
+  });
+
   it("emits the current choice separately from the profile at each submit", async () => {
     const onStart = vi.fn().mockRejectedValue(new Error("try again"));
     render(<StartRoastForm onStart={onStart} />);

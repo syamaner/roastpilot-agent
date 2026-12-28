@@ -78,6 +78,30 @@ def test_marker_schema(service: RoastService) -> None:
             if RoastProfile.model_fields[name].is_required()
         },
         _profile().model_dump(),
+        {
+            "name": "  Complete profile  ",
+            "bean_origin": "  Guji  ",
+            "bean_varietal": "  Heirloom  ",
+            "country": "  Ethiopia  ",
+            "farm": "  Test co-op  ",
+            "description": "  Natural; cocoa; secondary bean: Brazil  ",
+            "bean_species": "arabica",
+            "is_blend": True,
+            "processing": "natural",
+            "altitude_m": 2100,
+            "source_url": "  https://beans.example.test/products/guji?lot=42  ",
+            "charge_guidance_min_c": 179.99,
+            "charge_guidance_max_c": 180.0,
+            "initial_heat_percent": 70,
+            "initial_fan_percent": 40,
+            "pre_fc_heat": 85,
+            "pre_fc_fan": 30,
+            "target_drop_temp_c": 195.01,
+            "target_development_percent": 18.5,
+            "first_crack_bean_temp_c": 195.0,
+            "roast_style": "light",
+            "bean_weight_grams": 250.0,
+        },
     ],
 )
 def test_profile_projection(body: dict[str, Any]) -> None:
@@ -85,6 +109,10 @@ def test_profile_projection(body: dict[str, Any]) -> None:
     projected, marker = StartRoastRequest.model_validate({**body, "test_run": True}).split()
     assert type(projected) is RoastProfile
     assert marker is True
+    assert "test_run" not in projected.model_fields_set
+    assert "test_run" not in json.loads(projected.model_dump_json())
+    if "source_url" in body and body["source_url"] is not None:
+        assert projected.source_url == body["source_url"].strip()
     assert projected.model_fields_set == expected.model_fields_set
     assert projected.model_dump_json() == expected.model_dump_json()
 
