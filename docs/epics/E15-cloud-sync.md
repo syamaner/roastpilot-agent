@@ -155,5 +155,5 @@ The existing active epic pointer and epic order remain unchanged.
 | E15-E7 | HTTP review reads and cache | not started |
 | E15-E8 | Idle reference refresh and cached-only prepare | not started |
 
-Epic status: **open**. A0 is documentation/state only; no implementation unit
-has started; the feature is off.
+Epic status: **open**. A0 is documentation/state only; E1m is delivered in
+software (hardware-free), E1 remains pending, and the feature is off.
