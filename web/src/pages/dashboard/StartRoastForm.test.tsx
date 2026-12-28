@@ -608,3 +608,23 @@ describe("StartRoastForm saved first crack (#1135)", () => {
     expect(profile.first_crack_bean_temp_c).toBe(172);
   });
 });
+
+
+describe("E1m form provenance", () => {
+  it("emits the current choice separately from the profile at each submit", async () => {
+    const onStart = vi.fn().mockRejectedValue(new Error("try again"));
+    render(<StartRoastForm onStart={onStart} />);
+    fillMinimum();
+    expect(screen.getByTestId("start-roast-test-run")).not.toBeChecked();
+    fireEvent.click(screen.getByTestId("start-roast-test-run"));
+    fireEvent.submit(screen.getByTestId("start-roast-form"));
+    await screen.findByText("try again");
+    expect(onStart.mock.calls[0][1]).toBe(true);
+    expect(onStart.mock.calls[0][0]).not.toHaveProperty("test_run");
+    fireEvent.click(screen.getByTestId("start-roast-test-run"));
+    fireEvent.submit(screen.getByTestId("start-roast-form"));
+    await waitFor(() => expect(onStart).toHaveBeenCalledTimes(2));
+    expect(onStart.mock.calls[1][1]).toBe(false);
+    expect(onStart.mock.calls[1][0]).not.toHaveProperty("test_run");
+  });
+});

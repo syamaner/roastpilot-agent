@@ -464,6 +464,7 @@ function ClearStaleSessionAction({ runId }: { runId: string }): React.JSX.Elemen
 }
 
 export function StartRoastView(): React.JSX.Element {
+  const [testRun, setTestRun] = useState(false);
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   // #513 Codex follow-up: gate on `useFreshHealthGate`, not plain `useHealth`
@@ -557,9 +558,9 @@ export function StartRoastView(): React.JSX.Element {
   // compare against, so there is nothing to carry, and `/live` correctly
   // falls back to its plain fresh-health gate with no expected id to check.
   const handleStartRoast = useCallback(
-    async (profile: RoastProfile) => {
+    async (profile: RoastProfile, testRun: boolean) => {
       try {
-        const started = await api.startRoast(profile);
+        const started = await api.startRoast({ ...profile, test_run: testRun });
         const state: LiveNavigationState | undefined = started.instance_id
           ? { expectedInstanceId: started.instance_id }
           : undefined;
@@ -982,6 +983,8 @@ export function StartRoastView(): React.JSX.Element {
       <div className="flex flex-col gap-4" data-testid="start-roast-view">
         <StartRoastForm
           onStart={handleStartRoast}
+          testRun={testRun}
+          onTestRunChange={setTestRun}
           profiles={beanProfiles.data?.profiles ?? []}
           profilesLoading={beanProfiles.isLoading}
           onCreateProfile={handleCreateProfile}

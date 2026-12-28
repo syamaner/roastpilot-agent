@@ -34,7 +34,7 @@ import type {
   RoastDetail,
   RoastHistory,
   RoastedWeightRequest,
-  RoastProfile,
+  StartRoastRequest,
   RoastTimeline,
   RestartClearanceResult,
   StrandedFaultRetirementResult,
@@ -135,10 +135,10 @@ export const api = {
   health: () => healthRequest(),
 
   /** `POST /api/roasts` — start a roast (409 if one is active). */
-  startRoast: (profile: RoastProfile) =>
+  startRoast: (requestBody: StartRoastRequest) =>
     request<RoastDetail>("/api/roasts", {
       method: "POST",
-      body: JSON.stringify(profile),
+      body: JSON.stringify(requestBody),
     }),
 
   /** `GET /api/roasts` — history list, newest first. */

@@ -193,6 +193,7 @@ from roastpilot_agent.models import (
     StartHoldDisposition,
     StartHoldInstallOutcome,
     StartHoldSettlementOutcome,
+    StartRoastRequest,
     StrandedFaultRetirementEventData,
     StrandedFaultRetirementEventOutcome,
     StrandedFaultRetirementRequest,
@@ -7053,7 +7054,9 @@ class RoastService:
             if self._starting_run_id == run_id:
                 self._starting_run_id = None
 
-    async def start_roast(self, profile: RoastProfile) -> RoastDetail:
+    async def start_roast(
+        self, profile: RoastProfile, *, test_run: bool | None = None
+    ) -> RoastDetail:
         """Start a roast: reload saved config, respawn MCP if needed, persist the run.
 
         **Config reload (D76/D78 apply-next-roast guarantee):** the saved config
@@ -7091,6 +7094,8 @@ class RoastService:
         that advances it. The active-run check reads persisted state, so the
         guard holds across an agent restart.
         """
+        if test_run is not None and type(test_run) is not bool:
+            raise TypeError("test_run must be bool or None")
         # Capture before the first await, including the restart-epoch and
         # start-lock waits.  A global e-stop advances the process-only fence
         # synchronously even when it has no current target to dispatch to.
@@ -7264,6 +7269,7 @@ class RoastService:
                     profile=profile,
                     config=self._config,
                     agent_phase=RoastPhase.STARTING,
+                    test_run=test_run,
                 )
             except BaseException:
                 self._unpublished_start_run_id = None
@@ -10175,10 +10181,11 @@ async def health(request: Request) -> HealthResponse:
     )
 
 
-async def start_roast(profile: RoastProfile, service: ServiceDep) -> RoastDetail:
+async def start_roast(request: StartRoastRequest, service: ServiceDep) -> RoastDetail:
     """``POST /api/roasts`` — start a roast (409 if one is active)."""
     try:
-        return await service.start_roast(profile)
+        profile, test_run = request.split()
+        return await service.start_roast(profile, test_run=test_run)
     except (RoastRunConflictError, RoastConfigError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 

@@ -1975,3 +1975,15 @@ async def test_response_read_failure_after_history_pass_retains_settled_start(
         release.set()
         if service._loop_task is not None:
             await service._loop_task
+
+
+async def test_mock_human_start_keeps_marker_unknown(
+    fixture: tuple[RoastService, _BootstrapDouble],
+) -> None:
+    service, _ = fixture
+    detail = await service._start_mock_human_roast(PROFILE)
+    async with service._store.connection.execute(
+        "SELECT test_run FROM roast_runs WHERE id=?", (detail.id,)
+    ) as cursor:
+        row = await cursor.fetchone()
+        assert row is not None and tuple(row) == (None,)

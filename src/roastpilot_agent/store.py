@@ -739,6 +739,18 @@ CREATE TABLE faulted_run_exports (
 _BEAN_SOURCING_LEASE_DURATION = timedelta(minutes=2)
 _BEAN_SOURCING_LEASE_CONFIRMATION = timedelta(seconds=60)
 
+SCHEMA_V25_TEST_RUN_MARKER = """
+ALTER TABLE roast_runs ADD COLUMN test_run INTEGER CHECK (test_run IN (0, 1));
+CREATE TRIGGER roast_runs_test_run_immutable
+BEFORE UPDATE ON roast_runs
+FOR EACH ROW
+WHEN NEW.test_run IS NOT OLD.test_run
+BEGIN
+  SELECT RAISE(ABORT, 'roast_runs.test_run is immutable after insert');
+END;
+"""
+
+
 #: Ordered migration scripts; index+1 is the resulting PRAGMA user_version.
 #: Append-only — never edit a shipped migration (plan §8: schema migration
 #: is test-covered).
@@ -767,6 +779,7 @@ MIGRATIONS: tuple[str, ...] = (
     SCHEMA_V22_START_ATTEMPT_HOLD,
     SCHEMA_V23_FC_ANCHOR_TRACE,
     SCHEMA_V24_FAULTED_RUN_EXPORTS,
+    SCHEMA_V25_TEST_RUN_MARKER,
 )
 
 
@@ -3398,12 +3411,15 @@ class RoastStore:
         profile: RoastProfile,
         config: AppConfig,
         agent_phase: RoastPhase,
+        test_run: bool | None = None,
         started_at_utc: str | None = None,
     ) -> None:
         """Insert the roast_runs row (the FK parent for everything else).
 
         The profile and config are frozen as JSON at run start (plan §5).
         """
+        if test_run is not None and type(test_run) is not bool:
+            raise TypeError("test_run must be bool or None")
         now = started_at_utc or _utc_now()
         frozen_config = json.dumps(
             {
@@ -3414,8 +3430,8 @@ class RoastStore:
         )
         await self.connection.execute(
             "INSERT INTO roast_runs (id, agent_phase, profile_json, config_json,"
-            " started_at_utc, created_at_utc, updated_at_utc)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            " started_at_utc, created_at_utc, updated_at_utc, test_run)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 run_id,
                 agent_phase.value,
@@ -3424,6 +3440,7 @@ class RoastStore:
                 now,
                 now,
                 now,
+                None if test_run is None else int(test_run),
             ),
         )
         await self._commit_connection(self.connection)

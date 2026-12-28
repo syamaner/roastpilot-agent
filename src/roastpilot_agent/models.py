@@ -28,6 +28,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from pydantic.json_schema import SkipJsonSchema
 
 
 class RoastPhase(Enum):
@@ -858,6 +859,33 @@ class RoastProfile(_BeanProfileFieldsBase):
     """
 
     bean_weight_grams: float = Field(gt=0)
+
+
+def _omit_schema_default(schema: dict[str, Any]) -> None:
+    schema.pop("default", None)
+
+
+class StartRoastRequest(RoastProfile):
+    """Start-only provenance input, projected away from the frozen profile."""
+
+    test_run: StrictBool | SkipJsonSchema[None] = Field(
+        default=None, json_schema_extra=_omit_schema_default
+    )
+
+    @field_validator("test_run", mode="before")
+    @classmethod
+    def reject_null_marker(cls, value: object) -> object:
+        """Reject explicit null while retaining omission as unknown."""
+        if value is None:
+            raise ValueError("test_run must be a boolean when supplied")
+        return value
+
+    def split(self) -> tuple[RoastProfile, bool | None]:
+        """Return the original profile projection and the local provenance marker."""
+        return (
+            RoastProfile.model_validate(self.model_dump(exclude={"test_run"}, exclude_unset=True)),
+            self.test_run,
+        )
 
 
 def recording_origin_slug(profile: RoastProfile) -> str | None:

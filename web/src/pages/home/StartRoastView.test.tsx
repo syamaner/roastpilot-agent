@@ -1609,3 +1609,82 @@ describe("StartRoastView — clear-stale-session action (#525)", () => {
     expect(screen.queryByTestId("start-roast-stale-session-confirm")).toBeNull();
   });
 });
+
+
+describe("E1m start-only provenance", () => {
+  it.each([true, false])("retains %s across the hardware-clear form replacement", async (choice) => {
+    startRoastMock.mockRejectedValueOnce(new Error("hardware-clear acknowledgement required"));
+    const view = renderView();
+    const invalidate = vi.spyOn(view.client, "invalidateQueries").mockImplementation(async () => {
+      healthState.data = { active_run_id: null, mcp_hardware_clear_required: true, mcp_teardown_incident_id: "c".repeat(32) };
+      view.rerender();
+    });
+    const checkbox = screen.getByTestId("start-roast-test-run");
+    expect(checkbox).not.toBeChecked();
+    if (choice) fireEvent.click(checkbox);
+    fillMinimum();
+    fireEvent.submit(screen.getByTestId("start-roast-form"));
+    await waitFor(() => expect(invalidate).toHaveBeenCalledWith({ queryKey: ["health"] }));
+    expect(screen.getByTestId("hardware-clear-required")).toBeInTheDocument();
+    expect(startRoastMock).toHaveBeenCalledTimes(1);
+    for (const mutation of [acknowledgeHardwareClearMock, acknowledgeRestartClearanceMock, initializeSafetyRecordMock, clearStaleSessionMock, faultControlsActionMock, retireStrandedFaultMock]) {
+      expect(mutation).not.toHaveBeenCalled();
+    }
+    invalidate.mockImplementation(async () => undefined);
+    acknowledgeHardwareClearMock.mockResolvedValueOnce({ cleared: true } as never);
+    fireEvent.click(screen.getByTestId("hardware-clear-open"));
+    fireEvent.click(screen.getByTestId("hardware-clear-physical-check"));
+    fireEvent.change(screen.getByTestId("hardware-clear-reason"), { target: { value: "operator verified inactive" } });
+    fireEvent.click(screen.getByTestId("hardware-clear-submit"));
+    await screen.findByTestId("hardware-clear-acknowledged");
+    expect(acknowledgeHardwareClearMock).toHaveBeenCalledTimes(1);
+    // The subsequent fresh health snapshot restores the form.
+    healthState.data = { active_run_id: null, mcp_hardware_clear_required: false, mcp_teardown_incident_id: null };
+    view.rerender();
+    expect(screen.getByTestId("start-roast-test-run")).toHaveProperty("checked", choice);
+    expect(startRoastMock).toHaveBeenCalledTimes(1);
+    fillMinimum();
+    fireEvent.submit(screen.getByTestId("start-roast-form"));
+    await waitFor(() => expect(startRoastMock).toHaveBeenCalledTimes(2));
+    expect(startRoastMock.mock.calls[1]).toEqual([expect.objectContaining({ test_run: choice })]);
+  });
+
+  it("retains a rejected choice, permits a changed explicit retry and resets after success", async () => {
+    startRoastMock.mockRejectedValueOnce(new ApiError(409, "rejected"));
+    renderView();
+    fireEvent.click(screen.getByTestId("start-roast-test-run"));
+    fillMinimum();
+    fireEvent.submit(screen.getByTestId("start-roast-form"));
+    await waitFor(() => expect(screen.getByTestId("start-roast-error")).toBeInTheDocument());
+    expect(startRoastMock).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("start-roast-test-run")).toBeChecked();
+    fireEvent.click(screen.getByTestId("start-roast-test-run"));
+    fireEvent.submit(screen.getByTestId("start-roast-form"));
+    await waitFor(() => expect(screen.getByTestId("live-page")).toBeInTheDocument());
+    expect(startRoastMock.mock.calls[1]).toEqual([expect.objectContaining({ test_run: false })]);
+    expect(window.localStorage.length).toBe(0);
+    expect(window.sessionStorage.length).toBe(0);
+    cleanup();
+    renderView();
+    expect(screen.getByTestId("start-roast-test-run")).not.toBeChecked();
+  });
+
+  it("does not retry a lost response and retains the choice until a fresh view", async () => {
+    startRoastMock.mockRejectedValueOnce(new Error("network lost"));
+    const view = renderView();
+    const invalidate = vi.spyOn(view.client, "invalidateQueries");
+    fireEvent.click(screen.getByTestId("start-roast-test-run"));
+    fillMinimum();
+    fireEvent.submit(screen.getByTestId("start-roast-form"));
+    await screen.findByText("network lost");
+    expect(startRoastMock).toHaveBeenCalledTimes(1);
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["health"] });
+    expect(screen.getByTestId("start-roast-test-run")).toBeChecked();
+    view.rerender();
+    expect(startRoastMock).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("start-roast-test-run")).toBeChecked();
+    cleanup();
+    renderView();
+    expect(screen.getByTestId("start-roast-test-run")).not.toBeChecked();
+  });
+});

@@ -41,7 +41,7 @@ import { BeanProfilePicker } from "./BeanProfilePicker";
 export interface StartRoastFormProps {
   /** Submit the assembled profile. Resolves on 201; rejects (ApiError) on
    *  4xx/5xx — e.g. 409 when a roast is already active. Wired to `api.startRoast`. */
-  onStart: (profile: RoastProfile) => Promise<unknown>;
+  onStart: (profile: RoastProfile, testRun: boolean) => Promise<unknown>;
   /** The saved bean-profile library (from `useBeanProfiles`). */
   profiles?: BeanProfile[];
   /** Whether the library query is still loading. */
@@ -55,6 +55,8 @@ export interface StartRoastFormProps {
   onUpdateProfile?: (id: string, input: BeanProfileInput) => Promise<BeanProfile>;
   /** Archive a saved profile (wired to `useDeleteBeanProfile`); omit to hide it. */
   onArchiveProfile?: (id: string) => Promise<unknown>;
+  testRun?: boolean;
+  onTestRunChange?: (value: boolean) => void;
   className?: string;
 }
 
@@ -71,7 +73,12 @@ export function StartRoastForm({
   onUpdateProfile,
   onArchiveProfile,
   className,
+  testRun: controlledTestRun,
+  onTestRunChange,
 }: StartRoastFormProps): React.JSX.Element {
+  const [localTestRun, setLocalTestRun] = useState(false);
+  const testRun = controlledTestRun ?? localTestRun;
+  const setTestRun = onTestRunChange ?? setLocalTestRun;
   // The bean fields (filled from a selected profile, or entered manually).
   const [draft, setDraft] = useState<BeanProfileDraft>(DEFAULT_BEAN_PROFILE_DRAFT);
   const [errors, setErrors] = useState<BeanProfileErrors>({});
@@ -140,7 +147,7 @@ export function StartRoastForm({
     const profile: RoastProfile = { ...beanFields, bean_weight_grams: weightValue };
 
     try {
-      await onStart(profile);
+      await onStart(profile, testRun);
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
         setSubmitError("A roast is already active. Reload to view it.");
@@ -241,6 +248,20 @@ export function StartRoastForm({
             hint="This roast only — adjustable per roast"
             testIdPrefix="start-roast"
           />
+          <div className="sm:col-span-2">
+            <label className="flex items-center gap-2 text-sm">
+              <input
+                type="checkbox"
+                data-testid="start-roast-test-run"
+                checked={testRun}
+                onChange={(event) => setTestRun(event.target.checked)}
+              />
+              Test run (for example a dry run)
+            </label>
+            <p className="mt-1 text-xs text-muted-foreground">
+              Recorded with this run; cannot be changed after start.
+            </p>
+          </div>
         </fieldset>
 
         {/* The real-heat note: starting commands the roaster to preheat. */}
