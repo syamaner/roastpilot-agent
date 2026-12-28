@@ -20368,6 +20368,8 @@ def test_prompt_launch_boundary_1158(
     native: bool,
 ) -> None:
     """Both fake launch paths report fixed failures without altering join budgets."""
+    received: list[bytes] = []
+    appended: list[object] = []
     joins: list[float | None] = []
     writers: list[threading.Thread] = []
     hooks: list[threading.ExceptHookArgs] = []
@@ -20381,12 +20383,18 @@ def test_prompt_launch_boundary_1158(
             writers.append(self)
             super().join(timeout)
 
-    def fail(_process: object, _prompt: bytes) -> NoReturn:
+    def fail(_process: object, prompt: bytes) -> NoReturn:
+        received.append(prompt)
         raise RuntimeError("EXC_SENTINEL_1158")
 
+    def append_spy(*args: object, **kwargs: object) -> None:
+        appended.append((args, kwargs))
+
     monkeypatch.setattr(usage_cli, "_write_prompt", fail)
+    monkeypatch.setattr(usage_cli, "append_record", append_spy)
     if native:
         project, observed = _configure_native_launcher(tmp_path, monkeypatch)
+        Path("prompt").write_bytes(b"PROMPT_SENTINEL_1158")
         processes: list[_NativeProcess] = []
         monkeypatch.setattr(
             usage_cli.subprocess, "Popen", _native_popen(project, observed, processes)
@@ -20451,6 +20459,8 @@ def test_prompt_launch_boundary_1158(
     with pytest.raises(CaptureUsageError) as raised:
         command(arguments)
     assert str(raised.value) == "prompt delivery failed"
+    assert received == [b"PROMPT_SENTINEL_1158"]
+    assert appended == []
     assert joins == [None, usage_cli.TERMINATE_GRACE_SECONDS]
     assert all(not writer.is_alive() for writer in writers)
     assert processes[-1].stdin.closed
