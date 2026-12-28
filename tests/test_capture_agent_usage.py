@@ -20173,6 +20173,11 @@ def test_native_codex_supervisor_rejects_unbound_selected_generation_1028(
     assert [json.loads(frame)["type"] for frame in frames.values] == ["READY"]
 
 
+_PROMPT_TEXT_1158 = "_".join(("PROMPT", "SENTINEL", "1158"))
+_PROMPT_BYTES_1158 = _PROMPT_TEXT_1158.encode()
+_EXCEPTION_TEXT_1158 = "_".join(("EXC", "SENTINEL", "1158"))
+
+
 class _Sentinel1158(BaseException):
     """Exercise failures outside the Exception hierarchy at the thread boundary."""
 
@@ -20183,7 +20188,7 @@ class _PromptPipe1158:
     def __init__(
         self,
         *,
-        count: int | None = len(b"PROMPT_SENTINEL_1158"),
+        count: int | None = len(_PROMPT_BYTES_1158),
         write_error: BaseException | None = None,
         flush_error: BaseException | None = None,
         close_error: BaseException | None = None,
@@ -20198,7 +20203,7 @@ class _PromptPipe1158:
 
     def write(self, prompt: bytes) -> int | None:
         """Return the synthetic byte count or raise the selected write failure."""
-        assert prompt == b"PROMPT_SENTINEL_1158"
+        assert prompt == _PROMPT_BYTES_1158
         if self.write_error is not None:
             raise self.write_error
         return self.count
@@ -20228,13 +20233,13 @@ def test_prompt_complete_write_1158(has_flush: bool) -> None:
     pipe = _PromptPipe1158()
     stdin = pipe if has_flush else SimpleNamespace(write=pipe.write, close=pipe.close, closed=False)
     assert usage_cli._write_prompt(  # pyright: ignore[reportPrivateUsage]
-        _prompt_process_1158(stdin), b"PROMPT_SENTINEL_1158"
+        _prompt_process_1158(stdin), _PROMPT_BYTES_1158
     )
     assert pipe.closed and pipe.closes == 1
     assert pipe.flushes == int(has_flush)
 
 
-@pytest.mark.parametrize("count", [1, 0, None, len(b"PROMPT_SENTINEL_1158") + 1])
+@pytest.mark.parametrize("count", [1, 0, None, len(_PROMPT_BYTES_1158) + 1])
 @pytest.mark.parametrize("close_error", [None, OSError, ValueError])
 def test_prompt_incomplete_write_1158(
     count: int | None, close_error: type[Exception] | None
@@ -20242,7 +20247,7 @@ def test_prompt_incomplete_write_1158(
     """Short, absent and excessive byte counts fail without flushing."""
     pipe = _PromptPipe1158(count=count, close_error=close_error() if close_error else None)
     assert not usage_cli._write_prompt(  # pyright: ignore[reportPrivateUsage]
-        _prompt_process_1158(pipe), b"PROMPT_SENTINEL_1158"
+        _prompt_process_1158(pipe), _PROMPT_BYTES_1158
     )
     assert pipe.closed and pipe.closes == 1 and pipe.flushes == 0
 
@@ -20254,14 +20259,14 @@ def test_prompt_expected_failure_1158(
     stage: str, error_type: type[Exception], close_error: type[Exception] | None
 ) -> None:
     """Expected pipe failures retain a fixed false outcome through cleanup."""
-    error = error_type("EXC_SENTINEL_1158")
+    error = error_type(_EXCEPTION_TEXT_1158)
     pipe = _PromptPipe1158(
         write_error=error if stage == "write" else None,
         flush_error=error if stage == "flush" else None,
         close_error=close_error() if close_error else None,
     )
     assert not usage_cli._write_prompt(  # pyright: ignore[reportPrivateUsage]
-        _prompt_process_1158(pipe), b"PROMPT_SENTINEL_1158"
+        _prompt_process_1158(pipe), _PROMPT_BYTES_1158
     )
     assert pipe.closed and pipe.closes == 1
 
@@ -20269,9 +20274,9 @@ def test_prompt_expected_failure_1158(
 @pytest.mark.parametrize("error_type", [OSError, ValueError])
 def test_prompt_close_failure_1158(error_type: type[Exception]) -> None:
     """A completed write cannot report success after an expected close failure."""
-    pipe = _PromptPipe1158(close_error=error_type("EXC_SENTINEL_1158"))
+    pipe = _PromptPipe1158(close_error=error_type(_EXCEPTION_TEXT_1158))
     assert not usage_cli._write_prompt(  # pyright: ignore[reportPrivateUsage]
-        _prompt_process_1158(pipe), b"PROMPT_SENTINEL_1158"
+        _prompt_process_1158(pipe), _PROMPT_BYTES_1158
     )
     assert pipe.closes == 1 and pipe.flushes == 1
 
@@ -20283,7 +20288,7 @@ def test_prompt_unexpected_preserved_1158(
     stage: str, error_type: type[BaseException], close_error: type[Exception] | None
 ) -> None:
     """Cleanup preserves the unexpected primary object and its original chain."""
-    original = error_type("EXC_SENTINEL_1158")
+    original = error_type(_EXCEPTION_TEXT_1158)
     cause = LookupError("synthetic cause")
     original.__cause__ = cause
     pipe = _PromptPipe1158(
@@ -20293,7 +20298,7 @@ def test_prompt_unexpected_preserved_1158(
     )
     with pytest.raises(error_type) as raised:
         usage_cli._write_prompt(  # pyright: ignore[reportPrivateUsage]
-            _prompt_process_1158(pipe), b"PROMPT_SENTINEL_1158"
+            _prompt_process_1158(pipe), _PROMPT_BYTES_1158
         )
     assert raised.value is original
     assert original.__cause__ is cause and original.__context__ is None
@@ -20304,11 +20309,11 @@ def test_prompt_unexpected_preserved_1158(
 def test_prompt_unexpected_close_chaining_1158(primary: bool) -> None:
     """Unexpected cleanup failures propagate with normal Python primary context."""
     original = _Sentinel1158() if primary else None
-    cleanup = RuntimeError("EXC_SENTINEL_1158")
+    cleanup = RuntimeError(_EXCEPTION_TEXT_1158)
     pipe = _PromptPipe1158(write_error=original, close_error=cleanup)
     with pytest.raises(RuntimeError) as raised:
         usage_cli._write_prompt(  # pyright: ignore[reportPrivateUsage]
-            _prompt_process_1158(pipe), b"PROMPT_SENTINEL_1158"
+            _prompt_process_1158(pipe), _PROMPT_BYTES_1158
         )
     assert raised.value is cleanup and cleanup.__context__ is original
     assert pipe.closes == 1
@@ -20321,19 +20326,19 @@ def test_prompt_thread_contains_failures_1158(
     """Even BaseException failures cannot reach the thread hook or diagnostics."""
     hooks: list[threading.ExceptHookArgs] = []
     monkeypatch.setattr(threading, "excepthook", hooks.append)
-    pipe = _PromptPipe1158(write_error=RuntimeError("EXC_SENTINEL_1158"), close_error=OSError())
+    pipe = _PromptPipe1158(write_error=RuntimeError(_EXCEPTION_TEXT_1158), close_error=OSError())
     if failure != "cleanup":
 
         def fail(_process: object, _prompt: bytes) -> NoReturn:
             if failure == "base":
-                raise _Sentinel1158("EXC_SENTINEL_1158")
-            raise RuntimeError("EXC_SENTINEL_1158")
+                raise _Sentinel1158(_EXCEPTION_TEXT_1158)
+            raise RuntimeError(_EXCEPTION_TEXT_1158)
 
         monkeypatch.setattr(usage_cli, "_write_prompt", fail)
     result = [True]
     writer = threading.Thread(
         target=usage_cli._run_prompt_writer,  # pyright: ignore[reportPrivateUsage]
-        args=(_prompt_process_1158(pipe), b"PROMPT_SENTINEL_1158", result),
+        args=(_prompt_process_1158(pipe), _PROMPT_BYTES_1158, result),
         daemon=True,
     )
     writer.start()
@@ -20341,7 +20346,7 @@ def test_prompt_thread_contains_failures_1158(
     assert not writer.is_alive()
     assert result == [False] and hooks == []
     captured = capfd.readouterr()
-    for forbidden in ("PROMPT_SENTINEL_1158", "EXC_SENTINEL_1158", "RuntimeError", "_Sentinel1158"):
+    for forbidden in (_PROMPT_TEXT_1158, _EXCEPTION_TEXT_1158, "RuntimeError", "_Sentinel1158"):
         assert forbidden not in captured.out + captured.err
 
 
@@ -20355,7 +20360,7 @@ def test_prompt_thread_returns_1158(monkeypatch: pytest.MonkeyPatch, outcome: bo
     monkeypatch.setattr(usage_cli, "_write_prompt", write)
     result = [not outcome]
     usage_cli._run_prompt_writer(  # pyright: ignore[reportPrivateUsage]
-        _prompt_process_1158(_PromptPipe1158()), b"PROMPT_SENTINEL_1158", result
+        _prompt_process_1158(_PromptPipe1158()), _PROMPT_BYTES_1158, result
     )
     assert result == [outcome]
 
@@ -20385,7 +20390,7 @@ def test_prompt_launch_boundary_1158(
 
     def fail(_process: object, prompt: bytes) -> NoReturn:
         received.append(prompt)
-        raise RuntimeError("EXC_SENTINEL_1158")
+        raise RuntimeError(_EXCEPTION_TEXT_1158)
 
     def append_spy(*args: object, **kwargs: object) -> None:
         appended.append((args, kwargs))
@@ -20394,7 +20399,7 @@ def test_prompt_launch_boundary_1158(
     monkeypatch.setattr(usage_cli, "append_record", append_spy)
     if native:
         project, observed = _configure_native_launcher(tmp_path, monkeypatch)
-        Path("prompt").write_bytes(b"PROMPT_SENTINEL_1158")
+        Path("prompt").write_bytes(_PROMPT_BYTES_1158)
         processes: list[_NativeProcess] = []
         monkeypatch.setattr(
             usage_cli.subprocess, "Popen", _native_popen(project, observed, processes)
@@ -20403,7 +20408,7 @@ def test_prompt_launch_boundary_1158(
         command = usage_cli.run_native_claude_command
     else:
         monkeypatch.chdir(tmp_path)
-        Path("prompt").write_bytes(b"PROMPT_SENTINEL_1158")
+        Path("prompt").write_bytes(_PROMPT_BYTES_1158)
         process = _NativeProcess()
         processes = [process]
 
@@ -20459,7 +20464,7 @@ def test_prompt_launch_boundary_1158(
     with pytest.raises(CaptureUsageError) as raised:
         command(arguments)
     assert str(raised.value) == "prompt delivery failed"
-    assert received == [b"PROMPT_SENTINEL_1158"]
+    assert received == [_PROMPT_BYTES_1158]
     assert appended == []
     assert joins == [None, usage_cli.TERMINATE_GRACE_SECONDS]
     assert all(not writer.is_alive() for writer in writers)
@@ -20467,7 +20472,7 @@ def test_prompt_launch_boundary_1158(
     assert hooks == [] and not (tmp_path / ".agent-usage").exists()
     captured = capfd.readouterr()
     diagnostic = "".join(traceback.format_exception(raised.value)) + captured.out + captured.err
-    for forbidden in ("PROMPT_SENTINEL_1158", "EXC_SENTINEL_1158"):
+    for forbidden in (_PROMPT_TEXT_1158, _EXCEPTION_TEXT_1158):
         assert forbidden not in diagnostic
 
 
