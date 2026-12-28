@@ -14075,6 +14075,7 @@ async def test_slow_draft_bean_from_url_does_not_block_start_roast(
         config: AppConfig,
         agent_phase: RoastPhase,
         started_at_utc: str | None = None,
+        test_run: bool | None = None,
     ) -> None:
         assert cleanup_finished.is_set(), "draft cancellation must drain before persistence"
         await original_create_run(
@@ -14083,6 +14084,7 @@ async def test_slow_draft_bean_from_url_does_not_block_start_roast(
             config=config,
             agent_phase=agent_phase,
             started_at_utc=started_at_utc,
+            test_run=test_run,
         )
 
     monkeypatch.setattr("roastpilot_agent.api.draft_bean_profile_from_url", slow_draft)
