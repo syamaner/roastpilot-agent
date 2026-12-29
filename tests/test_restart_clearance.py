@@ -2,7 +2,9 @@
 
 import asyncio
 import contextlib
+import json
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -538,12 +540,29 @@ async def test_d220_upgrades_v19_terminal_history_without_granting_restart_clear
     legacy = RoastStore(path)
     await legacy.initialize()
     try:
-        await legacy.create_run(
-            run_id="v19-terminal",
-            profile=_profile(),
-            config=AppConfig(),
-            agent_phase=RoastPhase.COMPLETE,
+        config = AppConfig()
+        now = datetime.now(UTC).isoformat()
+        frozen_config = json.dumps(
+            {
+                "controller": config.controller.model_dump(mode="json"),
+                "safety": config.safety.model_dump(mode="json"),
+            },
+            sort_keys=True,
         )
+        await legacy.connection.execute(
+            "INSERT INTO roast_runs (id, agent_phase, profile_json, config_json,"
+            " started_at_utc, created_at_utc, updated_at_utc) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                "v19-terminal",
+                RoastPhase.COMPLETE.value,
+                _profile().model_dump_json(),
+                frozen_config,
+                now,
+                now,
+                now,
+            ),
+        )
+        await legacy.connection.commit()
         await legacy.complete_run(
             run_id="v19-terminal", outcome="completed", agent_phase=RoastPhase.COMPLETE
         )
@@ -587,6 +606,7 @@ async def test_d220_upgrades_v19_terminal_history_without_granting_restart_clear
             terminal_after = await cursor.fetchone()
         assert terminal_after is not None
         assert tuple(terminal_after)[: len(terminal_before)] == terminal_before
+        assert terminal_after["test_run"] is None
         assert await store.read_run("v19-terminal") is not None
         async with store.connection.execute(
             "SELECT COUNT(*) FROM operator_actions WHERE run_id IS NULL AND action = ? "
