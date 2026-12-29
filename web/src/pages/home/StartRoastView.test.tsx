@@ -1669,6 +1669,21 @@ describe("E1m start-only provenance", () => {
     expect(screen.getByTestId("start-roast-test-run")).not.toBeChecked();
   });
 
+  it("resets a successful true choice on a fresh mount", async () => {
+    renderView();
+    fireEvent.click(screen.getByTestId("start-roast-test-run"));
+    fillMinimum();
+    fireEvent.submit(screen.getByTestId("start-roast-form"));
+    await waitFor(() => expect(screen.getByTestId("live-page")).toBeInTheDocument());
+    expect(startRoastMock).toHaveBeenCalledTimes(1);
+    expect(startRoastMock.mock.calls[0]).toEqual([expect.objectContaining({ test_run: true })]);
+    expect(window.localStorage.length).toBe(0);
+    expect(window.sessionStorage.length).toBe(0);
+    cleanup();
+    renderView();
+    expect(screen.getByTestId("start-roast-test-run")).not.toBeChecked();
+  });
+
   it("does not retry a lost response and retains the choice until a fresh view", async () => {
     startRoastMock.mockRejectedValueOnce(new Error("network lost"));
     const view = renderView();

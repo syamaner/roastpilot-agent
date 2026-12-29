@@ -3,13 +3,15 @@
 
 import asyncio
 import json
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
 
 import aiosqlite
 import pytest
-from httpx import AsyncClient
+import pytest_asyncio
+from httpx import ASGITransport, AsyncClient
 
 import roastpilot_agent.store as store_module
 from roastpilot_agent.api import RoastService, create_app
@@ -19,7 +21,32 @@ from roastpilot_agent.store import MIGRATIONS, PersistedRun, RoastStore
 from tests.test_api import _profile
 from tests.test_store import fetch_one, historical_seeded_store
 
-pytest_plugins = ["tests.test_api"]
+
+@pytest_asyncio.fixture
+async def store(tmp_path: Path) -> AsyncIterator[RoastStore]:
+    """Yield an initialized store and close it after the test."""
+    instance = RoastStore(tmp_path / "api.sqlite3")
+    await instance.initialize()
+    try:
+        yield instance
+    finally:
+        await instance.close()
+
+
+@pytest.fixture
+def service(store: RoastStore) -> RoastService:
+    """Build the service using the module-local store."""
+    return RoastService(store)
+
+
+@pytest_asyncio.fixture
+async def client(service: RoastService) -> AsyncIterator[AsyncClient]:
+    """Yield an ASGI client and shut down its service afterwards."""
+    app = create_app(service)
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as instance:
+        yield instance
+    await service.shutdown()
 
 
 @pytest.mark.asyncio
