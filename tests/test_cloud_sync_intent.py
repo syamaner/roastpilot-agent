@@ -412,6 +412,8 @@ INVALID_STATES: list[dict[str, Any]] = [
     },
     {"acked_revision": 2, "observed_revision": 2, "blocker": Blocker.SERVER_AHEAD},
     {"field": NOTES, "value": "SECRET-NOTE-7f3a"},
+    {"desired_revision": 0, "value": ABSENT, "blocker": Blocker.REVISION_CONFLICT},
+    {"field": "operator_notes", "desired_revision": 0, "value": ABSENT},
 ]
 
 
@@ -485,12 +487,17 @@ def test_note_never_leaks() -> None:
     assert hash(note) == hash(PrivateNote(secret))
     assert note == PrivateNote(secret)
     assert note != PrivateNote("other")
+    exhausted = replace(
+        s,
+        fields=(s.fields[0], replace(field(s, NOTES), desired_revision=MAX_REVISION), s.fields[2]),
+    )
     actions = [
         lambda: s.apply_receipt(receipt(replace(c, roast_key="other"))),
         lambda: s.apply_receipt(receipt(replace(c, revision=2))),
         lambda: s.apply_receipt(receipt(replace(c, value=PrivateNote("other")))),
         lambda: s.edit(operator_notes=cast(Any, secret)),
         lambda: s.edit(operator_rating=cast(Any, note)),
+        lambda: exhausted.edit(operator_notes=note),
         lambda: PatchReceipt(c, RATING, APPLIED, 1),
         lambda: PatchReceipt(c, NOTES, STALE, 1),
         lambda: s.retry(NOTES),
@@ -544,8 +551,14 @@ def test_duplicate_receipts_idempotent(outcome: PatchOutcome, accepted: int) -> 
     s = fresh()
     r = receipt(candidate(s), outcome, accepted)
     once, _ = s.apply_receipt(r)
-    twice, _ = once.apply_receipt(r)
+    twice, effect = once.apply_receipt(r)
     assert once == twice
+    if outcome is CONFLICT:
+        assert effect is ReceiptEffect.CONFLICT
+    elif outcome in (APPLIED, PatchOutcome.ALREADY_APPLIED):
+        assert effect is ReceiptEffect.ACKNOWLEDGED
+    else:
+        assert effect is ReceiptEffect.IGNORED
 
 
 def test_older_rejection_above_desired_is_server_ahead() -> None:
@@ -572,6 +585,7 @@ def test_older_failure_without_newer_evidence_inert(
     assert field(s).status is previous.status
     assert field(s).blocker is previous.blocker
     assert field(s).acked_revision == previous.acked_revision
+    assert field(s).observed_revision == max(previous.observed_revision, accepted)
     assert effect is ReceiptEffect.IGNORED
 
 
@@ -603,6 +617,29 @@ def test_rejection_then_ack_syncs() -> None:
     s, effect = rejected().apply_receipt(receipt(candidate(fresh())))
     assert field(s).status is FieldStatus.SYNCED
     assert effect is ReceiptEffect.ACKNOWLEDGED
+
+
+@pytest.mark.parametrize("accepted", [0, 1])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_current_conflict_precedes_rejection(accepted: int, reverse: bool) -> None:
+    s = fresh()
+    c = candidate(s)
+    receipts = (receipt(c, REJECTED, accepted), receipt(c, CONFLICT))
+    for r in reversed(receipts) if reverse else receipts:
+        s, _ = s.apply_receipt(r)
+    expected = FieldState(LEARNING, True, 1, 0, 1, Blocker.REVISION_CONFLICT)
+    assert field(s) == expected
+    assert field(s).status is FieldStatus.CONFLICT
+    assert not s.pending_candidates()
+    for r in receipts:
+        s, effect = s.apply_receipt(r)
+        assert field(s) == expected
+        assert effect is (
+            ReceiptEffect.CONFLICT if r.outcome is CONFLICT else ReceiptEffect.IGNORED
+        )
+    with pytest.raises(InvalidTransitionError):
+        s.retry(LEARNING)
+    assert field(s) == expected
 
 
 @pytest.mark.parametrize("success", [APPLIED, PatchOutcome.ALREADY_APPLIED])
