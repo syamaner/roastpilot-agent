@@ -33,7 +33,7 @@ from roastpilot_agent.ambient_evidence import (
     AmbientDoctrineEvidence,
     derive_ambient_doctrine_evidence,
 )
-from roastpilot_agent.cloud_sync.intent import ConsentSnapshot
+from roastpilot_agent.cloud_sync.intent import ABSENT, Absent, ConsentSnapshot
 from roastpilot_agent.config import AppConfig, ControllerConfig, SafetyLimits
 from roastpilot_agent.fc_prediction import FcPredictionSnapshot
 from roastpilot_agent.human_persistence import (
@@ -4553,16 +4553,17 @@ class RoastStore:
 
     @_bounded(_StorageAccess.SHARED_WRITE)
     async def set_operator_rating(
-        self, run_id: str, *, rating: Literal[1, 2, 3, 4, 5], notes: str | None = None
+        self, run_id: str, *, rating: Literal[1, 2, 3, 4, 5], notes: str | None | Absent = ABSENT
     ) -> None:
         """Operator self-rating — one of the explicit immutability
         exceptions on completed runs (plan §5). Completed runs only: the
         store enforces the contract so E7 never has to (an in-progress
         run cannot be silently stamped with a rating)."""
         cursor = await self.connection.execute(
-            "UPDATE roast_runs SET operator_rating = ?, operator_notes = ?,"
+            "UPDATE roast_runs SET operator_rating = ?,"
+            " operator_notes = CASE WHEN ? THEN operator_notes ELSE ? END,"
             " updated_at_utc = ? WHERE id = ? AND completed_at_utc IS NOT NULL",
-            (rating, notes, _utc_now(), run_id),
+            (rating, notes is ABSENT, None if notes is ABSENT else notes, _utc_now(), run_id),
         )
         await self._commit_connection(self.connection)
         if cursor.rowcount == 0:

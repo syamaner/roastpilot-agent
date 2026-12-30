@@ -7697,13 +7697,15 @@ class RoastService:
             # run's adapter-cached exact session.
             roaster.reset_session_identity_for_new_run()
         identity_epoch = None
-        identity_source = None
+        identity_source: Callable[[], RunStartIdentity] | None = None
         if _fresh_enrolment is not None and isinstance(roaster, RoasterControlAdapter):
             try:
                 identity_epoch = roaster.run_start_identity.epoch
 
-                def identity_source() -> RunStartIdentity:
+                def read_start_identity() -> RunStartIdentity:
                     return roaster.run_start_identity
+
+                identity_source = read_start_identity
             except Exception:
                 pass
         # Gates are per live run: a completed prior run must never reject the
@@ -8578,7 +8580,9 @@ class RoastService:
             raise RoastRunConflictError(
                 f"run {run_id} is still in progress; rate it after completion"
             )
-        await self._store.set_operator_rating(run_id, rating=rating.stars, notes=rating.notes)
+        await self._store.set_operator_rating(
+            run_id, rating=rating.stars, notes=rating.notes_edit()
+        )
         rated = await self._store.read_run(run_id)
         if rated is None:  # pragma: no cover — immutable once completed
             raise RuntimeError(f"read_run returned None for rated run {run_id}")
