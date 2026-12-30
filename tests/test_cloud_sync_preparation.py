@@ -628,39 +628,100 @@ async def test_invalid_saved_profile_blocks_create_only(store: RoastStore) -> No
 async def test_private_values_absent_everywhere(
     store: RoastStore, caplog: pytest.LogCaptureFixture
 ) -> None:
-    service, _, wire, run_id = await start(store, consent=False)
-    assert service.runner is not None
-    from tests.test_cloud_sync_enrolment import export_result
+    from roastpilot_agent.advisor import FakeAdvisor
+    from roastpilot_agent.api import RoastService
+    from roastpilot_agent.cloud_sync.intent import ConsentSnapshot
+    from roastpilot_agent.models import SseEventType
+    from tests.conftest import FakeClock
+    from tests.test_api import _live_decision
+    from tests.test_cloud_sync_enrolment import Wire, adapter, export_result
 
-    class Exporter:
-        async def export_roast_log(self) -> Any:
-            return export_result(wire.session, True)
+    class PrivacyWire(Wire):
+        bean = 178.0
+        env = 185.0
+        t0 = False
+        fc = False
 
-    service.runner._exporter = Exporter()
-    await finish(service)
-    await service.runner._flush_events()
+        async def __call__(self, tool: str, args: dict[str, object]) -> Any:
+            result = await super().__call__(tool, args)
+            if tool == "get_roast_state":
+                result["device_state"]["bean_temp_c"] = self.bean
+                result["device_state"]["env_temp_c"] = self.env
+                result["t0_status"]["status"] = "detected" if self.t0 else "pending"
+                result["first_crack_status"]["status"] = "detected" if self.fc else "pending"
+                result["elapsed_monotonic_seconds"] = clock.now
+                result["events"] = []
+            return result
+
+    wire = PrivacyWire()
+    wire.session = "disjoint-private-session-identity"
+    control = adapter(wire)
+    clock = FakeClock()
+    advisor = FakeAdvisor(default_decision=_live_decision())
+    service = RoastService(
+        store,
+        roaster=control,
+        advisor=advisor,
+        clock=clock,
+        run_loop=False,
+        _start_enrolment=ConsentSnapshot(False),
+    )
+    queue = service.events.subscribe()
     public: list[Any] = []
     async with AsyncClient(
         transport=ASGITransport(app=create_app(service)), base_url="http://test"
     ) as client:
+        response = await client.post(
+            "/api/roasts", json={**_profile().model_dump(mode="json"), "test_run": False}
+        )
+        assert response.status_code == 201
+        public.append(response.text)
+        run_id = response.json()["id"]
+        assert service.runner is not None
+        clock.advance(1)
+        assert not await service.runner.tick_once()
+        wire.bean, wire.env, wire.t0 = 95.0, 150.0, True
+        for _ in range(3):
+            clock.advance(1)
+            assert not await service.runner.tick_once()
+        assert service.runner._controller.phase.value == "roasting_pre_first_crack"
+        wire.bean, wire.env, wire.fc = 180.0, 205.0, True
+        clock.advance(1)
+        assert not await service.runner.tick_once()
+        assert service.runner._controller.phase.value == "development"
+
+        class Exporter:
+            async def export_roast_log(self) -> Any:
+                return export_result(wire.session, True)
+
+        service.runner._exporter = Exporter()
+        await finish(service)
+        await service.runner._flush_events()
         for path in (
             "/api/health",
             "/api/roasts",
             f"/api/roasts/{run_id}",
             f"/api/roasts/{run_id}/timeline",
             f"/api/roasts/{run_id}/telemetry",
-            f"/api/roasts/{run_id}/logs",
+            f"/api/roasts/{run_id}/log",
         ):
             response = await client.get(path)
+            assert response.status_code == 200, (path, response.text)
             public.append(response.text)
+    for table in ("roast_events", "telemetry_snapshots", "advisor_decisions", "safety_evaluations"):
+        rows = [tuple(r) for r in await store.connection.execute_fetchall(f"SELECT * FROM {table}")]
+        assert rows, table
+        public.append(rows)
+    assert advisor.contexts
+    public.append([c.model_dump() for c in advisor.contexts])
+    frames = [queue.get_nowait() for _ in range(queue.qsize())]
+    assert any(f.event is SseEventType.TELEMETRY for f in frames)
+    assert any(f.event is SseEventType.ADVISORY for f in frames)
+    assert any(f.event is SseEventType.LOGS_EXPORTED for f in frames)
+    public.append([f.render() for f in frames])
     public.append(await fetch_one(store, "SELECT export_manifest_json FROM roast_runs"))
-    for table in ("roast_events", "telemetry_snapshots", "advisor_decisions"):
-        public.append(
-            [tuple(r) for r in await store.connection.execute_fetchall(f"SELECT * FROM {table}")]
-        )
     public.append(repr(service.runner._controller.snapshot()))
     public.append(caplog.text)
-    rendered = repr(public)
     for forbidden in (
         wire.session,
         "cloud_enrolled",
@@ -668,5 +729,22 @@ async def test_private_values_absent_everywhere(
         "ConsentSnapshot",
         "run_start_identity",
     ):
-        assert forbidden not in rendered
+        assert forbidden not in repr(public)
     await service.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_missing_saved_run_uses_real_store(store: RoastStore) -> None:
+    assert await ExportPreparation(store).prepare_create(RUN) == ExportNotFound(KEY)
+
+
+def test_malformed_saved_facts_constructor_is_value_free() -> None:
+    with pytest.raises(ExportEvidenceError, match="profile") as error:
+        facts(profile="private-malformed-profile")
+    assert "private-malformed-profile" not in str(error.value)
+
+
+def test_metadata_invalid_profile_and_draft_constructor() -> None:
+    assert curate_metadata(None) == MetadataBlocked(("profile",))  # type: ignore[arg-type]
+    with pytest.raises(ExportEvidenceError, match="draft"):
+        CreateDraft(None, summary())  # type: ignore[arg-type]

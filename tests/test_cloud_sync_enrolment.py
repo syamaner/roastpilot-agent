@@ -44,9 +44,11 @@ class Wire:
         self.entered = asyncio.Event()
         self.release = asyncio.Event()
         self.calls: list[str] = []
+        self.requests: list[tuple[str, dict[str, object]]] = []
 
     async def __call__(self, tool: str, args: dict[str, object]) -> Any:
         self.calls.append(tool)
+        self.requests.append((tool, dict(args)))
         session = self.session
         if tool == self.pause:
             self.entered.set()
@@ -409,16 +411,56 @@ async def test_identity_error_never_blocks_completion(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("prior", ["unenrolled", "faulted"])
-async def test_session_reuse_never_proves_identity(prior: str) -> None:
+async def test_session_reuse_never_proves_identity(
+    store: RoastStore, prior: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from roastpilot_agent.models import OperatorAction, OperatorActionRequest
+    from tests.test_api import _await_durable_open_fault_lease, _d212_request, _fault_ack_state
+
     wire = Wire()
     roaster = adapter(wire)
-    # All successes are tracked regardless of the caller's enrolment/outcome.
-    roaster.reset_session_identity_for_new_run()
-    await roaster.start_session()
-    roaster.reset_session_identity_for_new_run()
-    await roaster.start_session()
-    assert roaster.run_start_identity.session_id is None
+    previous = RoastService(store, roaster=roaster, run_loop=False)
+    detail = await previous.start_roast(_profile())
+    assert previous.runner is not None
+    if prior == "faulted":
+        await previous.submit_operator_action(
+            detail.id,
+            OperatorActionRequest(
+                action=OperatorAction.EMERGENCY_STOP, payload={"reason": "synthetic"}
+            ),
+        )
+        assert not await previous.runner.tick_once()
+        assert previous.runner._controller.phase is RoastPhase.FAULTED
+        await _await_durable_open_fault_lease(previous, store, detail.id)
+        monkeypatch.setattr(
+            roaster,
+            "read_fault_acknowledgement_state",
+            AsyncMock(return_value=_fault_ack_state(session_id=wire.session)),
+        )
+        assert (
+            await previous.submit_operator_action(detail.id, _d212_request(previous))
+        ).result == "accepted"
+        assert await previous.runner.tick_once()
+    else:
+        await finish(previous)
+    saved = await store.read_run(detail.id)
+    assert saved is not None and saved.outcome == ("faulted" if prior == "faulted" else "completed")
+    assert await fetch_one(
+        store, "SELECT cloud_enrolled, mcp_session_id FROM roast_runs WHERE id=?", (detail.id,)
+    ) == (None, None)
+    await previous.shutdown()
+    successor = RoastService(
+        store, roaster=roaster, run_loop=False, _start_enrolment=ConsentSnapshot(True)
+    )
+    new = await successor.start_roast(_profile())
+    await finish(successor)
+    assert await fetch_one(
+        store, "SELECT outcome, mcp_session_id FROM roast_runs WHERE id=?", (new.id,)
+    ) == ("completed", None)
     assert roaster._run_identity_history == {wire.session: 1}
+    await successor.shutdown()
 
 
 @pytest.mark.asyncio
@@ -509,13 +551,26 @@ async def test_runner_epoch_lookup_failure_is_local_only(
 
 @pytest.mark.asyncio
 async def test_recovery_builder_has_no_binding_context(store: RoastStore) -> None:
-    service, _, _, run_id = await start(store)
-    runner = await service._build_runner(run_id, _profile())
-    assert runner is not None
-    assert runner._start_identity_epoch is None
-    await finish(service)
-    assert await fetch_one(store, "SELECT mcp_session_id FROM roast_runs") == (None,)
-    await service.shutdown()
+    previous, roaster, _, run_id = await start(store)
+    await previous.shutdown()
+    # New service with enrolment configured, but recovery cannot establish fresh Start proof.
+    recovered = RoastService(
+        store, roaster=roaster, run_loop=False, _start_enrolment=ConsentSnapshot(True)
+    )
+    before = roaster.run_started_session_id
+    await recovered.recover_on_start()
+    assert recovered.active_run_id == run_id and recovered.runner is not None
+    assert recovered.runner._controller.phase is RoastPhase.OPERATOR_RECOVERY_REQUIRED
+    assert recovered.runner._start_identity_epoch is None
+    assert recovered.runner._start_identity_source is None
+    assert roaster.run_started_session_id is None
+    assert before is not None
+    await finish(recovered)
+    assert await fetch_one(store, "SELECT mcp_session_id, outcome FROM roast_runs") == (
+        None,
+        "completed",
+    )
+    await recovered.shutdown()
 
 
 @pytest.mark.asyncio
@@ -649,3 +704,231 @@ async def test_human_cache_preparation_preserves_run_epoch() -> None:
     await roaster.start_session()
     assert roaster._run_identity_epoch == epoch
     assert roaster._identity_generation == generation + 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("site", ["reset", "record", "runner_epoch", "start_epoch"])
+async def test_bookkeeping_failure_matches_unenrolled_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, site: str
+) -> None:
+    from roastpilot_agent.advisor import FakeAdvisor
+    from tests.conftest import FakeClock
+    from tests.test_api import _live_decision
+
+    async def run(enrolled: bool) -> tuple[Any, ...]:
+        database = RoastStore(tmp_path / ("enrolled" if enrolled else "baseline"))
+        await database.initialize()
+        wire = Wire()
+
+        class FailingAdapter(RoasterControlAdapter):
+            break_start_epoch = False
+
+            def __getattribute__(self, name: str) -> Any:
+                if name == "_run_identity_epoch" and self.break_start_epoch:
+                    raise RuntimeError("private-start-epoch")
+                return super().__getattribute__(name)
+
+            async def start_session(self, **kwargs: Any) -> None:
+                self.break_start_epoch = enrolled and site == "start_epoch"
+                try:
+                    await super().start_session(**kwargs)
+                finally:
+                    self.break_start_epoch = False
+
+            @property
+            def run_start_identity(self) -> RunStartIdentity:
+                if enrolled and site == "runner_epoch":
+                    raise RuntimeError("private-runner-epoch")
+                return super().run_start_identity
+
+        control = FailingAdapter(RoasterMCPClient(wire), _track_run_identity=True)
+
+        def fail(*args: Any) -> None:
+            raise RuntimeError("private-bookkeeping")
+
+        if enrolled and site in ("reset", "record"):
+            monkeypatch.setattr(
+                control, "_advance_run_identity" if site == "reset" else "_record_run_start", fail
+            )
+        clock = FakeClock()
+        advisor = FakeAdvisor(default_decision=_live_decision())
+        service = RoastService(
+            database,
+            roaster=control,
+            advisor=advisor,
+            clock=clock,
+            run_loop=False,
+            _start_enrolment=ConsentSnapshot(True) if enrolled else None,
+        )
+        try:
+            detail = await service.start_roast(_profile())
+            assert service.runner is not None
+            phases = [service.runner._controller.phase]
+            clock.advance(1)
+            await service.runner.tick_once()
+            phases.append(service.runner._controller.phase)
+            await finish(service)
+            phases.append(service.runner._controller.phase)
+            await service.runner._flush_events()
+            events = [
+                tuple(r)
+                for r in await database.connection.execute_fetchall(
+                    "SELECT kind, source, payload_json FROM roast_events ORDER BY id"
+                )
+            ]
+            evaluations = [
+                tuple(r)
+                for r in await database.connection.execute_fetchall(
+                    "SELECT rule, verdict, input_heat, input_fan, adjusted_heat,"
+                    " adjusted_fan, reason FROM safety_evaluations ORDER BY id"
+                )
+            ]
+            assert events and evaluations
+            assert await fetch_one(
+                database, "SELECT outcome, mcp_session_id FROM roast_runs WHERE id=?", (detail.id,)
+            ) == ("completed", None)
+            return phases, events, evaluations, wire.requests
+        finally:
+            await service.shutdown()
+            await database.close()
+
+    assert await run(True) == await run(False)
+
+
+@pytest.mark.asyncio
+async def test_actual_strict_mock_and_replay_paths_store_null(tmp_path: Path) -> None:
+    from roastpilot_agent.human_protection import ControlAuthority
+    from roastpilot_agent.models import RestartClearanceRequest
+    from roastpilot_agent.replay import create_replay_app
+    from tests.test_controller import PROFILE
+    from tests.test_mcp_client import _BootstrapDouble, _bs_process, _hs_payload, _hs_raw
+
+    db = RoastStore(tmp_path / "strict.sqlite3")
+    await db.initialize()
+    double = _BootstrapDouble()
+    double.replies["start_roast_session"] = _hs_raw(_hs_payload())
+    double.replies["set_recording_metadata"] = _hs_raw(
+        {"origin": "ethiopia-harness", "roast_num": 1}
+    )
+    service = RoastService(
+        db,
+        mcp=_bs_process(double),
+        authority=ControlAuthority.HUMAN,
+        run_loop=False,
+        _mock_human_start=True,
+    )
+    try:
+        request = RestartClearanceRequest(physical_confirmation=True)
+        assert (await service.acknowledge_restart_clearance(request)).cleared
+        await service._start_mock_human_roast(PROFILE)
+        assert await fetch_one(
+            db, "SELECT cloud_enrolled, learning_consent, mcp_session_id FROM roast_runs"
+        ) == (None, None, None)
+        assert service.runner is not None and service.runner._start_identity_epoch is None
+    finally:
+        await service.shutdown()
+        await db.close()
+    fixture = Path(__file__).parent / "fixtures/replay/cooling-complete"
+    _, replay, source = await create_replay_app(
+        fixture, tmp_path / "replay.sqlite3", step_mode=True
+    )
+    try:
+        assert await fetch_one(
+            replay._store, "SELECT cloud_enrolled, learning_consent, mcp_session_id FROM roast_runs"
+        ) == (None, None, None)
+        assert await fetch_one(replay._store, "SELECT count(*) FROM roast_runs") == (1,)
+        # A repeated source start is refused and creates no second persisted run.
+        with pytest.raises(RuntimeError, match="already started"):
+            await source.start()
+        assert await fetch_one(replay._store, "SELECT count(*) FROM roast_runs") == (1,)
+    finally:
+        await source.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", ["", " padded ", "bad\x00id", "\ud800", "x" * 129])
+async def test_malformed_start_identity_fails_closed(value: str) -> None:
+    wire = Wire()
+    wire.session = value
+    control = adapter(wire)
+    await control.start_session()
+    assert control.run_start_identity.session_id is None
+    assert control.run_started_session_id == value
+    assert control._run_identity_reason == "invalid identity history"
+
+
+@pytest.mark.asyncio
+async def test_old_fresh_reply_records_history_without_changing_current() -> None:
+    wire = Wire()
+    wire.pause = "start_roast_session"
+    control = adapter(wire)
+    control.reset_session_identity_for_new_run()
+    old = asyncio.create_task(control.start_session())
+    await wire.entered.wait()
+    control.reset_session_identity_for_new_run()
+    wire.session = "new-current"
+    wire.pause = None
+    await control.start_session()
+    wire.release.set()
+    await old
+    assert control.run_start_identity.session_id == "new-current"
+    assert len(control._run_identity_history) == 2
+
+
+@pytest.mark.asyncio
+async def test_export_identity_attribute_failure_is_neutral_to_local_completion(
+    store: RoastStore,
+) -> None:
+    from types import SimpleNamespace
+
+    service, _, _, _ = await start(store)
+
+    class Result(SimpleNamespace):
+        @property
+        def session_id(self) -> str:
+            raise RuntimeError("private-export-identity")
+
+    class Exporter:
+        async def export_roast_log(self) -> Any:
+            return Result(
+                log_dir="local", jsonl_path="a", csv_path="b", summary_path="c", ready=True, note=""
+            )
+
+    assert service.runner is not None
+    service.runner._exporter = Exporter()
+    await finish(service)
+    assert await fetch_one(store, "SELECT outcome, mcp_session_id FROM roast_runs") == (
+        "completed",
+        None,
+    )
+    await service.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_absent_exporter_is_explicitly_supported(store: RoastStore) -> None:
+    service, _, wire, _ = await start(store)
+    assert service.runner is not None and service.runner._exporter is None
+    await finish(service)
+    assert await fetch_one(
+        store, "SELECT outcome, mcp_session_id, export_manifest_json FROM roast_runs"
+    ) == ("completed", wire.session, None)
+    await service.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_late_duplicate_of_older_session_keeps_unrelated_current_claim() -> None:
+    wire = Wire()
+    control = adapter(wire)
+    control.reset_session_identity_for_new_run()
+    await control.start_session()
+    control.reset_session_identity_for_new_run()
+    wire.pause = "start_roast_session"
+    old = asyncio.create_task(control.start_session())
+    await wire.entered.wait()
+    control.reset_session_identity_for_new_run()
+    wire.session = "unrelated-current"
+    wire.pause = None
+    await control.start_session()
+    wire.release.set()
+    await old
+    assert control.run_start_identity.session_id == "unrelated-current"

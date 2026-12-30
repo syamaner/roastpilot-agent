@@ -771,7 +771,7 @@ async def test_prepare_refuses_without_partial_bookkeeping(
         def dirty_reset() -> None:
             adapter._started_session_id = "leftover"
 
-        monkeypatch.setattr(adapter, "reset_session_identity_for_new_run", dirty_reset)
+        monkeypatch.setattr(adapter, "_reset_session_cache", dirty_reset)
     before = h.controller.snapshot()
     events = list(h.emitter.events)
     assert not h.controller._prepare_human_session(adapter, PROFILE)
