@@ -29,6 +29,7 @@ from roastpilot_agent.cloud_sync.eligibility import (
     MarkerEvidence,
     SourceBinding,
     Undetermined,
+    evaluate_eligibility,
 )
 
 SAMPLE = TelemetrySample(1.125, 123.456789, 234, 25, 100)
@@ -313,6 +314,7 @@ def test_ineligible_never_projects_telemetry(evidence: Any) -> None:
     result = project_telemetry(evidence, LOGGED, ATTESTED)
     assert type(result) is TelemetryNotEligible
     assert type(result.decision) in (Excluded, Undetermined)
+    assert result.decision == evaluate_eligibility(evidence)
     assert not hasattr(result, "to_rows")
 
 
@@ -322,6 +324,7 @@ def test_private_identifiers_never_projected() -> None:
     with pytest.raises(ExportEvidenceError) as caught:
         TelemetryReady(LOGGED, replace(ATTESTED, source=SourceBinding(OTHER, SOURCE.session_key)))
     assert RUN not in str(caught.value) and SOURCE.session_key not in str(caught.value)
+    assert OTHER not in str(caught.value)
 
 
 def test_projection_mutation_is_isolated() -> None:

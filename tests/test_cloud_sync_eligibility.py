@@ -156,6 +156,22 @@ def test_origin_requires_same_session(binding: SourceBinding | EvidenceGap) -> N
     assert (EligibilityCheck.ORIGIN, EvidenceGap.UNBOUND) in decision.issues
 
 
+def test_matching_foreign_binding_and_origin_are_both_unbound() -> None:
+    foreign = SourceBinding(OTHER, SOURCE.session_key)
+    evidence = replace(
+        make_evidence(),
+        binding=foreign,
+        origin=ProvenOrigin(foreign, ORIGIN.started_at_utc),
+    )
+    assert evaluate_eligibility(evidence) == Undetermined(
+        RUN,
+        (
+            (EligibilityCheck.BINDING, EvidenceGap.UNBOUND),
+            (EligibilityCheck.ORIGIN, EvidenceGap.UNBOUND),
+        ),
+    )
+
+
 def test_enrolment_has_no_clock_or_marker() -> None:
     assert [f.name for f in fields(StartEnrolment)] == ["run_key"]
 

@@ -41,6 +41,7 @@ from roastpilot_agent.cloud_sync.eligibility import (
     ProvenOrigin,
     SourceBinding,
     Undetermined,
+    evaluate_eligibility,
 )
 
 ORDER = (
@@ -226,6 +227,30 @@ def test_contradictory_order_blocks(offsets: tuple[int, int, int]) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("absent", "offsets"),
+    (
+        (RoastEvent.FIRST_CRACK, (26, 16, 6)),
+        (RoastEvent.FIRST_CRACK, (6, 16, 6)),
+        (RoastEvent.BEANS_DROPPED, (16, 6, 26)),
+        (RoastEvent.BEANS_ADDED, (6, 26, 16)),
+    ),
+    ids=(
+        "no-crack-reversed",
+        "no-crack-equal",
+        "no-drop-crack-before-added",
+        "no-added-drop-before-crack",
+    ),
+)
+def test_contradictory_order_with_verified_absence_blocks(
+    absent: RoastEvent, offsets: tuple[int, int, int]
+) -> None:
+    value = replace(timeline(offsets), **{absent.value: VerifiedEventAbsence(SOURCE, absent)})
+    assert project_summary(make_evidence(), value) == SummaryBlocked(
+        ((SummaryCheck.EVENT_ORDER, EvidenceGap.CONTRADICTED),)
+    )
+
+
 @pytest.mark.parametrize(("crack", "percent"), ((6, 100.0), (26, 0.0)))
 def test_equal_crack_boundaries_allowed(crack: int, percent: float) -> None:
     assert ready(timeline((6, crack, 26))).development_time_percent == percent
@@ -295,6 +320,47 @@ def test_direct_summary_construction_validates(change: dict[str, Any]) -> None:
 
 
 @pytest.mark.parametrize(
+    "foreign",
+    (SourceBinding(OTHER, SOURCE.session_key), SourceBinding(RUN, "other-session")),
+    ids=("different-run", "different-session"),
+)
+def test_direct_summary_rejects_foreign_origin(foreign: SourceBinding) -> None:
+    summary = ready()
+    with pytest.raises(ExportEvidenceError, match="^origin$"):
+        CuratedSummary(
+            summary.source,
+            ProvenOrigin(foreign, summary.origin.started_at_utc),
+            summary.beans_added,
+            summary.first_crack,
+            summary.beans_dropped,
+        )
+
+
+@pytest.mark.parametrize("slot", tuple(RoastEvent))
+@pytest.mark.parametrize("kind", ("observed", "absence", "none"))
+def test_direct_timeline_rejects_wrong_slot(slot: RoastEvent, kind: str) -> None:
+    wrong_event = (
+        RoastEvent.FIRST_CRACK if slot is RoastEvent.BEANS_ADDED else RoastEvent.BEANS_ADDED
+    )
+    item = (
+        ObservedEvent(SOURCE, wrong_event, 16, None)
+        if kind == "observed"
+        else VerifiedEventAbsence(SOURCE, wrong_event)
+        if kind == "absence"
+        else None
+    )
+    values: dict[str, Any] = {event.value: getattr(timeline(), event.value) for event in RoastEvent}
+    values[slot.value] = item
+    with pytest.raises(ExportEvidenceError, match=f"^{slot.value}$"):
+        SessionTimeline(SOURCE, **values)
+
+
+def test_derived_instant_rejects_naive_value() -> None:
+    with pytest.raises(ExportEvidenceError, match="^value$"):
+        DerivedInstant(datetime(2026, 1, 1), InstantProvenance.DERIVED_FROM_VERIFIED_ORIGIN, None)
+
+
+@pytest.mark.parametrize(
     "build",
     [
         lambda: cast(Any, SessionTimeline)(
@@ -340,6 +406,7 @@ def test_ineligible_never_projects_summary(evidence: Any) -> None:
     result = project_summary(evidence, timeline())
     assert type(result) is SummaryNotEligible
     assert type(result.decision) in (Excluded, Undetermined)
+    assert result.decision == evaluate_eligibility(evidence)
 
 
 def test_private_identifiers_never_projected() -> None:
@@ -348,6 +415,7 @@ def test_private_identifiers_never_projected() -> None:
     with pytest.raises(ExportEvidenceError) as caught:
         replace(ready(), source=SourceBinding(OTHER, SOURCE.session_key))
     assert RUN not in str(caught.value) and SOURCE.session_key not in str(caught.value)
+    assert OTHER not in str(caught.value)
 
 
 def test_projection_mutation_is_isolated() -> None:
