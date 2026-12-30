@@ -234,6 +234,9 @@ def test_other_roast_receipt_rejected() -> None:
     with pytest.raises(ReceiptMismatchError):
         newer.apply_receipt(receipt(c))
     assert newer == learning_two()
+    with pytest.raises(ReceiptMismatchError):
+        newer.apply_receipt(receipt(c, STALE, 9))
+    assert newer == learning_two()
 
 
 def test_wrong_field_receipt_rejected() -> None:
@@ -245,12 +248,24 @@ def test_never_issued_revision_rejected() -> None:
     s = fresh()
     with pytest.raises(ReceiptMismatchError):
         s.apply_receipt(receipt(replace(candidate(s), revision=2)))
+    assert s == fresh()
 
 
-def test_forged_same_revision_different_value_rejected() -> None:
+@pytest.mark.parametrize("outcome", [None, REJECTED, APPLIED, CONFLICT, STALE])
+def test_forged_same_revision_different_value_rejected(
+    outcome: PatchOutcome | None,
+) -> None:
     s = fresh()
+    c = candidate(s)
+    if outcome is not None:
+        s, _ = s.apply_receipt(receipt(c, outcome, 9 if outcome is STALE else 1))
+        assert not s.pending_candidates()
+    before = asdict(s)
     with pytest.raises(ReceiptMismatchError):
-        s.apply_receipt(receipt(replace(candidate(s), value=False)))
+        s.apply_receipt(receipt(replace(c, value=False)))
+    assert asdict(s) == before
+    if outcome is None:
+        assert s == fresh()
 
 
 def test_applied_acks_exact_revision_only() -> None:
@@ -267,6 +282,39 @@ def test_applied_acks_exact_revision_only() -> None:
     s, _ = s.apply_receipt(receipt(old, REJECTED, 7))
     assert field(s).acked_revision == 2
     assert field(s).observed_revision == 7
+
+
+@pytest.mark.parametrize("older_outcome", [APPLIED, PatchOutcome.ALREADY_APPLIED])
+@pytest.mark.parametrize("current_outcome", [APPLIED, PatchOutcome.ALREADY_APPLIED])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_success_receipts_in_each_revision_order(
+    older_outcome: PatchOutcome, current_outcome: PatchOutcome, reverse: bool
+) -> None:
+    s = learning_two()
+    old, current = candidate(fresh()), candidate(s)
+    receipts = (receipt(old, older_outcome), receipt(current, current_outcome))
+    for r in reversed(receipts) if reverse else receipts:
+        previous_ack = field(s).acked_revision
+        s, effect = s.apply_receipt(r)
+        assert field(s).acked_revision >= previous_ack
+        if r.candidate == current:
+            assert effect is ReceiptEffect.ACKNOWLEDGED
+            duplicate_effect = ReceiptEffect.ACKNOWLEDGED
+        else:
+            assert effect is (
+                ReceiptEffect.IGNORED if reverse else ReceiptEffect.OLDER_ACKNOWLEDGED
+            )
+            duplicate_effect = ReceiptEffect.IGNORED
+            if not reverse:
+                assert field(s) == FieldState(LEARNING, False, 2, 1, 1)
+                assert field(s).status is FieldStatus.PENDING
+                assert s.pending_candidates() == (current,)
+        duplicate, effect = s.apply_receipt(r)
+        assert duplicate == s
+        assert effect is duplicate_effect
+    assert field(s) == FieldState(LEARNING, False, 2, 2, 2)
+    assert field(s).status is FieldStatus.SYNCED
+    assert not s.pending_candidates()
 
 
 def test_older_ack_does_not_ack_newer_edit() -> None:
@@ -352,6 +400,7 @@ INVALID_STATES: list[dict[str, Any]] = [
         "blocker": Blocker.SERVER_AHEAD,
     },
     {"acked_revision": 2, "observed_revision": 2, "blocker": Blocker.SERVER_AHEAD},
+    {"field": NOTES, "value": "SECRET-NOTE-7f3a"},
 ]
 
 
@@ -363,8 +412,10 @@ def test_invalid_state_combinations_raise(changes: dict[str, Any]) -> None:
         field=RATING, value=3, desired_revision=1, acked_revision=0, observed_revision=0
     )
     values.update(changes)
-    with pytest.raises(InvalidStateError):
+    with pytest.raises(InvalidStateError) as caught:
         FieldState(**values)
+    assert "SECRET-NOTE-7f3a" not in str(caught.value)
+    assert "SECRET-NOTE-7f3a" not in repr(caught.value)
 
 
 def test_public_types_frozen() -> None:
@@ -505,13 +556,19 @@ def test_rejection_then_ack_syncs() -> None:
     assert effect is ReceiptEffect.ACKNOWLEDGED
 
 
+@pytest.mark.parametrize("success", [APPLIED, PatchOutcome.ALREADY_APPLIED])
 @pytest.mark.parametrize("reverse", [False, True])
-def test_revision_conflict_beats_same_revision_success_both_orders(reverse: bool) -> None:
+def test_revision_conflict_beats_same_revision_success_both_orders(
+    reverse: bool, success: PatchOutcome
+) -> None:
     s = fresh()
     c = candidate(s)
-    receipts = [receipt(c), receipt(c, CONFLICT)]
+    receipts = [receipt(c, success), receipt(c, CONFLICT)]
     for r in reversed(receipts) if reverse else receipts:
-        s, _ = s.apply_receipt(r)
+        s, effect = s.apply_receipt(r)
+        assert effect is (
+            ReceiptEffect.CONFLICT if r.outcome is CONFLICT else ReceiptEffect.ACKNOWLEDGED
+        )
     assert field(s).status is FieldStatus.CONFLICT
     assert field(s).blocker is Blocker.REVISION_CONFLICT
     assert field(s).acked_revision == 1
@@ -540,13 +597,34 @@ def test_conflict_sticky_until_edit() -> None:
     edited = s.edit(contributed_to_learning=False)
     assert candidate(edited).revision == 8
     assert field(edited).blocker is None
+    assert (field(edited).acked_revision, field(edited).observed_revision) == (2, 7)
+    assert field(edited).status is FieldStatus.PENDING
+
+
+@pytest.mark.parametrize("outcome,accepted", [(REJECTED, 2), (CONFLICT, 2), (STALE, 7)])
+def test_explicit_note_clear_after_rejection_or_conflict(
+    outcome: PatchOutcome, accepted: int
+) -> None:
+    s = fresh().edit(operator_notes=PrivateNote("first"))
+    s, _ = s.apply_receipt(receipt(candidate(s, NOTES)))
+    s = s.edit(operator_notes=PrivateNote("second"))
+    s, _ = s.apply_receipt(receipt(candidate(s, NOTES), outcome, accepted))
+    assert field(s, NOTES).status is (
+        FieldStatus.REJECTED if outcome is REJECTED else FieldStatus.CONFLICT
+    )
+    assert all(c.field is not NOTES for c in s.pending_candidates())
+    cleared = s.edit(operator_notes=None)
+    assert field(cleared, NOTES) == FieldState(NOTES, None, accepted + 1, 1, accepted)
+    assert field(cleared, NOTES).status is FieldStatus.PENDING
+    assert candidate(cleared, NOTES).value is None
+    assert field(cleared) == field(s)
 
 
 def test_invalid_receipt_inputs() -> None:
     test_other_roast_receipt_rejected()
     test_wrong_field_receipt_rejected()
     test_never_issued_revision_rejected()
-    test_forged_same_revision_different_value_rejected()
+    test_forged_same_revision_different_value_rejected(None)
     test_receipt_exact_types(True)
     with pytest.raises(InvalidReceiptError):
         fresh().apply_receipt(cast(Any, None))
