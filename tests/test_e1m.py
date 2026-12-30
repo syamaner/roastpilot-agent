@@ -273,9 +273,9 @@ async def test_v25_preserves_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyP
     new = RoastStore(path)
     try:
         await new.initialize()
-        assert await new.schema_version() == 25
+        assert await new.schema_version() == 26
         after = await new.connection.execute_fetchall("SELECT * FROM roast_runs ORDER BY id")
-        assert [tuple(row) for row in after] == [tuple(row) + (None,) for row in before]
+        assert [tuple(row) for row in after] == [tuple(row) + (None, None, None) for row in before]
         for run_id in ("active", "completed", "faulted"):
             with pytest.raises(aiosqlite.IntegrityError, match="immutable"):
                 await new.connection.execute(

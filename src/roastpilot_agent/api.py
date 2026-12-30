@@ -65,6 +65,7 @@ from roastpilot_agent.catalogue_recommendations import (
     CatalogueRankingContext,
     recommend_from_catalogue,
 )
+from roastpilot_agent.cloud_sync.intent import ConsentSnapshot
 from roastpilot_agent.config import AdvisorConfig, AppConfig, ControllerConfig, MCPDeviceConfig
 from roastpilot_agent.config_store import (
     AppConfigEdit,
@@ -124,6 +125,7 @@ from roastpilot_agent.mcp_client import (
     MCPServerProcess,
     RoasterControlAdapter,
     RoastSessionState,
+    RunStartIdentity,
     SessionPresence,
     ambient_reading_is_live,
     ambient_reading_is_malformed,
@@ -1210,7 +1212,13 @@ class RoastRunner:
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         configured_doctrine_enabled: bool | None = None,
         recovered_history_mutation_lock: asyncio.Lock | None = None,
+        _start_identity_epoch: int | None = None,
+        _start_identity_source: Callable[[], RunStartIdentity] | None = None,
     ) -> None:
+        self._start_identity_epoch = _start_identity_epoch
+        self._start_identity_source = _start_identity_source
+        self._export_session_id: str | None = None
+        self._export_identity_invalid = False
         self._controller = controller
         self._store = store
         self._emitter = emitter
@@ -2621,11 +2629,25 @@ class RoastRunner:
             self._completion_persistence_initiated = True
         try:
             if phase is RoastPhase.COMPLETE:
+                session_id = self._completion_session_id()
                 manifest = await self._export_logs()
+                if session_id != self._completion_session_id():
+                    session_id = None
+                if self._export_identity_invalid or (
+                    self._export_session_id is not None and self._export_session_id != session_id
+                ):
+                    session_id = None
+                if (
+                    manifest is not None
+                    and manifest.ready
+                    and self._export_session_id != session_id
+                ):
+                    session_id = None
                 await self._store.complete_run(
                     run_id=self._run_id,
                     outcome="completed",
                     agent_phase=phase,
+                    mcp_session_id=session_id,
                     log_dir=None if manifest is None else manifest.log_dir,
                     export_manifest=None if manifest is None else manifest.model_dump(mode="json"),
                 )
@@ -2778,11 +2800,31 @@ class RoastRunner:
                 "faulted run %s: could not store the roast-log export", self._run_id, exc_info=True
             )
 
+    def _completion_session_id(self) -> str | None:
+        try:
+            if self._start_identity_epoch is None or self._start_identity_source is None:
+                return None
+            identity = self._start_identity_source()
+            if (
+                type(identity) is not RunStartIdentity
+                or identity.epoch != self._start_identity_epoch
+            ):
+                return None
+            value = identity.session_id
+            if type(value) is not str or not value or value != value.strip() or "\x00" in value:
+                return None
+            value.encode("utf-8")
+            return value
+        except Exception:
+            return None
+
     async def _export_logs(self) -> LogManifest | None:
         """Export the roast log at completion (step 11). Export is a diagnostic
         file write, not a roaster control command, so it does not route through
         the command×phase matrix. A failed export surfaces as ``command_failed``
         and leaves the run completed without a manifest."""
+        self._export_session_id = None
+        self._export_identity_invalid = False
         if self._exporter is None:  # pragma: no cover — production wires the adapter exporter
             return None
         try:
@@ -2790,6 +2832,15 @@ class RoastRunner:
         except Exception:
             self._emitter.emit(RoastEventKind.COMMAND_FAILED, {"command": "export_roast_log"})
             return None
+        if self._start_identity_epoch is not None:
+            try:
+                export_session = getattr(result, "session_id", None)
+                if export_session is None or type(export_session) is str:
+                    self._export_session_id = export_session
+                else:
+                    self._export_identity_invalid = True
+            except Exception:
+                self._export_identity_invalid = True
         manifest = LogManifest(
             log_dir=result.log_dir,
             jsonl_path=result.jsonl_path,
@@ -3255,7 +3306,14 @@ class RoastService:
         clock: Callable[[], float] = time.monotonic,
         authority: ControlAuthority = ControlAuthority.AUTOMATIC,
         _mock_human_start: bool = False,
+        _start_enrolment: ConsentSnapshot | None = None,
     ) -> None:
+        if _start_enrolment is not None:
+            if type(_start_enrolment) is not ConsentSnapshot:
+                raise TypeError("invalid enrolment")
+            if live_serve_mode or recording_replay_mode or _mock_human_start:
+                raise ValueError("enrolment unavailable in this mode")
+        self._start_enrolment = _start_enrolment
         if _mock_human_start:
             if (
                 roaster is not None
@@ -7270,6 +7328,7 @@ class RoastService:
                     config=self._config,
                     agent_phase=RoastPhase.STARTING,
                     test_run=test_run,
+                    enrolment=self._start_enrolment,
                 )
             except BaseException:
                 self._unpublished_start_run_id = None
@@ -7466,6 +7525,7 @@ class RoastService:
             run_id,
             profile,
             start_write_permitted=start_write_permitted,
+            _fresh_enrolment=self._start_enrolment,
         )
         if runner is None:  # pragma: no cover — guarded by the caller
             return
@@ -7605,6 +7665,7 @@ class RoastService:
         configured_doctrine_enabled: bool | None = None,
         start_write_permitted: Callable[[], bool] | None = None,
         recovered_history_mutation_lock: asyncio.Lock | None = None,
+        _fresh_enrolment: ConsentSnapshot | None = None,
     ) -> "RoastRunner | None":
         """Construct a controller + runner bound to ``run_id`` (shared by the
         fresh-start and restart-recovery paths). ``None`` in API-only mode.
@@ -7635,6 +7696,16 @@ class RoastService:
             # start_session can therefore retain only UNKNOWN, never a prior
             # run's adapter-cached exact session.
             roaster.reset_session_identity_for_new_run()
+        identity_epoch = None
+        identity_source = None
+        if _fresh_enrolment is not None and isinstance(roaster, RoasterControlAdapter):
+            try:
+                identity_epoch = roaster.run_start_identity.epoch
+
+                def identity_source() -> RunStartIdentity:
+                    return roaster.run_start_identity
+            except Exception:
+                pass
         # Gates are per live run: a completed prior run must never reject the
         # independent operator e-stop for a newly constructed runner.
         self._fault_acknowledgement_gate = _FaultAcknowledgementGate()
@@ -7714,6 +7785,8 @@ class RoastService:
             ),
             configured_doctrine_enabled=configured_doctrine_enabled,
             recovered_history_mutation_lock=recovered_history_mutation_lock,
+            _start_identity_epoch=identity_epoch,
+            _start_identity_source=identity_source,
         )
         if self._authority is ControlAuthority.HUMAN:
             self._store.set_human_history_run(

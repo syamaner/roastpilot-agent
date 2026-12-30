@@ -33,6 +33,7 @@ from roastpilot_agent.ambient_evidence import (
     AmbientDoctrineEvidence,
     derive_ambient_doctrine_evidence,
 )
+from roastpilot_agent.cloud_sync.intent import ConsentSnapshot
 from roastpilot_agent.config import AppConfig, ControllerConfig, SafetyLimits
 from roastpilot_agent.fc_prediction import FcPredictionSnapshot
 from roastpilot_agent.human_persistence import (
@@ -751,6 +752,42 @@ END;
 """
 
 
+SCHEMA_V26_CLOUD_ENROLMENT = """
+ALTER TABLE roast_runs ADD COLUMN cloud_enrolled INTEGER CHECK (cloud_enrolled = 1);
+ALTER TABLE roast_runs ADD COLUMN learning_consent INTEGER
+  CHECK (learning_consent IN (0, 1))
+  CHECK ((learning_consent IS NULL) = (cloud_enrolled IS NULL));
+CREATE TRIGGER roast_runs_cloud_enrolment_immutable
+BEFORE UPDATE ON roast_runs
+FOR EACH ROW
+WHEN NEW.cloud_enrolled IS NOT OLD.cloud_enrolled
+  OR NEW.learning_consent IS NOT OLD.learning_consent
+BEGIN
+  SELECT RAISE(ABORT, 'roast_runs cloud enrolment is immutable after insert');
+END;
+CREATE TRIGGER roast_runs_enrolled_insert_unbound
+BEFORE INSERT ON roast_runs
+FOR EACH ROW
+WHEN NEW.cloud_enrolled IS 1 AND NEW.mcp_session_id IS NOT NULL
+BEGIN
+  SELECT RAISE(ABORT, 'enrolled roast_runs must be inserted unbound');
+END;
+CREATE TRIGGER roast_runs_enrolled_bind_at_completion
+BEFORE UPDATE ON roast_runs
+FOR EACH ROW
+WHEN NEW.cloud_enrolled IS 1
+  AND NEW.mcp_session_id IS NOT OLD.mcp_session_id
+  AND NOT (OLD.mcp_session_id IS NULL
+    AND OLD.completed_at_utc IS NULL
+    AND NEW.completed_at_utc IS NOT NULL
+    AND NEW.outcome IS 'completed'
+    AND NEW.agent_phase IS 'complete')
+BEGIN
+  SELECT RAISE(ABORT, 'enrolled session binds only at normal completion');
+END;
+"""
+
+
 #: Ordered migration scripts; index+1 is the resulting PRAGMA user_version.
 #: Append-only — never edit a shipped migration (plan §8: schema migration
 #: is test-covered).
@@ -780,6 +817,7 @@ MIGRATIONS: tuple[str, ...] = (
     SCHEMA_V23_FC_ANCHOR_TRACE,
     SCHEMA_V24_FAULTED_RUN_EXPORTS,
     SCHEMA_V25_TEST_RUN_MARKER,
+    SCHEMA_V26_CLOUD_ENROLMENT,
 )
 
 
@@ -3412,12 +3450,15 @@ class RoastStore:
         config: AppConfig,
         agent_phase: RoastPhase,
         test_run: bool | None = None,
+        enrolment: ConsentSnapshot | None = None,
         started_at_utc: str | None = None,
     ) -> None:
         """Insert the roast_runs row (the FK parent for everything else).
 
         The profile and config are frozen as JSON at run start (plan §5).
         """
+        if enrolment is not None and type(enrolment) is not ConsentSnapshot:
+            raise TypeError("invalid enrolment")
         if test_run is not None and type(test_run) is not bool:
             raise TypeError("test_run must be bool or None")
         now = started_at_utc or _utc_now()
@@ -3430,8 +3471,9 @@ class RoastStore:
         )
         await self.connection.execute(
             "INSERT INTO roast_runs (id, agent_phase, profile_json, config_json,"
-            " started_at_utc, created_at_utc, updated_at_utc, test_run)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            " started_at_utc, created_at_utc, updated_at_utc, test_run,"
+            " cloud_enrolled, learning_consent)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 run_id,
                 agent_phase.value,
@@ -3441,6 +3483,8 @@ class RoastStore:
                 now,
                 now,
                 None if test_run is None else int(test_run),
+                None if enrolment is None else 1,
+                None if enrolment is None else int(enrolment.contributes_to_learning),
             ),
         )
         await self._commit_connection(self.connection)
@@ -4278,13 +4322,15 @@ class RoastStore:
         fault_reason: str | None = None,
         log_dir: str | None = None,
         export_manifest: object = None,
+        mcp_session_id: str | None = None,
     ) -> None:
         """Finalize a run; from this point the immutability triggers guard
         everything except the operator/cloud fields."""
         now = _utc_now()  # one instant: completed_at == updated_at at completion
         cursor = await self.connection.execute(
             "UPDATE roast_runs SET completed_at_utc = ?, outcome = ?, agent_phase = ?,"
-            " fault_reason = ?, log_dir = ?, export_manifest_json = ?, updated_at_utc = ?"
+            " fault_reason = ?, log_dir = ?, export_manifest_json = ?, updated_at_utc = ?,"
+            " mcp_session_id = COALESCE(mcp_session_id, ?)"
             " WHERE id = ?",
             (
                 now,
@@ -4294,6 +4340,7 @@ class RoastStore:
                 log_dir,
                 None if export_manifest is None else json.dumps(export_manifest, sort_keys=True),
                 now,
+                mcp_session_id,
                 run_id,
             ),
         )
