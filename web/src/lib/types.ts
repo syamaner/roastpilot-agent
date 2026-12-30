@@ -1255,3 +1255,6 @@ export interface DevicesSnapshot {
   audio_input: DeviceOption[];
   audio_input_error: string | null;
 }
+
+/** Start-only provenance; never part of a saved profile or response. */
+export type StartRoastRequest = RoastProfile & { test_run: boolean };

@@ -3967,3 +3967,9 @@ order:
 with the **FakeAdvisor** (no key). Only the **#173 / #172 bake-off model+prompt selection**
 needs a live key + operator judgment + API cost — that step is operator-gated, done as a
 focused session once the key is in hand.
+
+**29 Dec 2026 — E15-E1m local roast-start marker (Refs #957):**
+Start/API/SPA capture a strict test-run choice as immutable local provenance.
+Software delivered with hardware-free tests; cloud sync remains off. E1,
+G1–G6 and activation remain pending; #957 stays open. No upload, eligibility,
+real-roaster or readiness claim. The active pointer and A0 history are unchanged.

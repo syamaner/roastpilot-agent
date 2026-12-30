@@ -691,7 +691,7 @@ async def test_v6_rebuild_preserves_existing_roast_events(
     await old.initialize()
     try:
         assert await old.schema_version() == 5
-        await seeded_store(old)
+        await historical_seeded_store(old)
         await old.record_event(
             run_id="run-1",
             kind=RoastEventKind.FIRST_CRACK,
@@ -741,7 +741,7 @@ async def test_v8_rebuild_preserves_existing_roast_events(
     await old.initialize()
     try:
         assert await old.schema_version() == 7
-        await seeded_store(old)
+        await historical_seeded_store(old)
         await old.record_event(
             run_id="run-1",
             kind=RoastEventKind.DRYING_END,
@@ -787,7 +787,7 @@ async def test_v9_migration_adds_nullable_ambient_columns_back_compat(
     await old.initialize()
     try:
         assert await old.schema_version() == 8
-        await seeded_store(old)
+        await historical_seeded_store(old)
     finally:
         await old.close()
 
@@ -836,7 +836,7 @@ async def test_v10_migration_adds_explicit_ambient_captured_latch_back_compat(
     await old.initialize()
     try:
         assert await old.schema_version() == 9
-        await seeded_store(old)
+        await historical_seeded_store(old)
         # A pre-v10 row that already captured ambient the OLD way (a non-null
         # reading, written directly against the v9-shaped table — no
         # ``ambient_captured`` column exists yet on this schema, so the real
@@ -889,7 +889,7 @@ async def test_v13_migration_adds_excluded_flag_back_compat(
     await old.initialize()
     try:
         assert await old.schema_version() == 12
-        await seeded_store(old)
+        await historical_seeded_store(old)
         # Complete the run against the pre-v13 schema — no ``excluded``
         # column exists yet, so this is a genuine pre-existing completed
         # roast (``complete_run`` only touches columns present since v1/v2).
@@ -901,7 +901,7 @@ async def test_v13_migration_adds_excluded_flag_back_compat(
     upgraded = RoastStore(db_path=db_path)
     await upgraded.initialize()
     try:
-        assert await upgraded.schema_version() == 24 == len(MIGRATIONS)
+        assert await upgraded.schema_version() == 25 == len(MIGRATIONS)
         row = await fetch_one(upgraded, "SELECT excluded FROM roast_runs WHERE id = 'run-1'")
         assert row == (0,)
         detail = await upgraded.read_run("run-1")
@@ -917,11 +917,11 @@ async def test_v13_migration_adds_excluded_flag_back_compat(
 
 
 @pytest.mark.asyncio
-async def test_fresh_store_is_v24(tmp_store: RoastStore) -> None:
-    """A brand-new store lands on the current (v24) schema version."""
+async def test_fresh_store_is_v25(tmp_store: RoastStore) -> None:
+    """A brand-new store lands on the current (v25) schema version."""
     await tmp_store.initialize()
     try:
-        assert await tmp_store.schema_version() == 24 == len(MIGRATIONS)
+        assert await tmp_store.schema_version() == 25 == len(MIGRATIONS)
     finally:
         await tmp_store.close()
 
@@ -937,7 +937,7 @@ async def test_v14_migration_upgrades_real_v13_database(
     await old.initialize()
     try:
         assert await old.schema_version() == 13
-        await seeded_store(old)
+        await historical_seeded_store(old)
     finally:
         await old.close()
 
@@ -945,7 +945,7 @@ async def test_v14_migration_upgrades_real_v13_database(
     upgraded = RoastStore(db_path)
     await upgraded.initialize()
     try:
-        assert await upgraded.schema_version() == 24
+        assert await upgraded.schema_version() == 25
         assert await upgraded.read_run("run-1") is not None
         assert "bean_sourcing_attempts" in await fetch_names(upgraded, "table")
         assert "idx_bean_sourcing_attempt_expiry" in await fetch_names(upgraded, "index")
@@ -974,7 +974,7 @@ async def test_v15_migration_adds_catalogue_counts_to_real_v14_database(
     upgraded = RoastStore(db_path)
     await upgraded.initialize()
     try:
-        assert await upgraded.schema_version() == 24 == len(MIGRATIONS)
+        assert await upgraded.schema_version() == 25 == len(MIGRATIONS)
         row = await fetch_one(
             upgraded,
             "SELECT catalogue_discovered_count, catalogue_extracted_count"
@@ -1005,7 +1005,7 @@ async def test_v16_migration_adds_nullable_d96_trace_to_real_v15_database(
     await old.initialize()
     try:
         assert await old.schema_version() == 15
-        await seeded_store(old)
+        await historical_seeded_store(old)
         # Use the actual v15 column set: the current write method quite
         # correctly targets v16 and therefore cannot manufacture a pre-v16
         # row after the migration list has been pinned back.
@@ -1031,7 +1031,7 @@ async def test_v16_migration_adds_nullable_d96_trace_to_real_v15_database(
     upgraded = RoastStore(db_path)
     await upgraded.initialize()
     try:
-        assert await upgraded.schema_version() == 24 == len(MIGRATIONS)
+        assert await upgraded.schema_version() == 25 == len(MIGRATIONS)
         [point] = await upgraded.read_telemetry_points("run-1")
         assert point.post_fc_recovery_enabled is None
         assert point.post_fc_heat_authority_state is None
@@ -1053,7 +1053,7 @@ async def test_v17_migration_preserves_historical_event_ids_and_index(
     await old.initialize()
     try:
         assert await old.schema_version() == 16
-        await seeded_store(old)
+        await historical_seeded_store(old)
         await old.record_event(
             run_id="run-1",
             kind=RoastEventKind.FAULT,
@@ -1068,7 +1068,7 @@ async def test_v17_migration_preserves_historical_event_ids_and_index(
     upgraded = RoastStore(db_path)
     await upgraded.initialize()
     try:
-        assert await upgraded.schema_version() == 24 == len(MIGRATIONS)
+        assert await upgraded.schema_version() == 25 == len(MIGRATIONS)
         assert (
             await fetch_one(upgraded, "SELECT id FROM roast_events WHERE run_id = 'run-1'")
             == historical
@@ -1379,6 +1379,32 @@ async def seeded_store(
         agent_phase=RoastPhase.STARTING,
         started_at_utc=started_at_utc,
     )
+    return store
+
+
+async def historical_seeded_store(store: RoastStore, run_id: str = "run-1") -> RoastStore:
+    """Seed a predecessor using its historical run INSERT shape."""
+    await store.initialize()
+    now = datetime.now(UTC).isoformat()
+    await store.connection.execute(
+        "INSERT INTO roast_runs (id, agent_phase, profile_json, config_json, "
+        "started_at_utc, created_at_utc, updated_at_utc) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (
+            run_id,
+            "starting",
+            PROFILE.model_dump_json(),
+            json.dumps(
+                {
+                    "controller": AppConfig().controller.model_dump(mode="json"),
+                    "safety": AppConfig().safety.model_dump(mode="json"),
+                }
+            ),
+            now,
+            now,
+            now,
+        ),
+    )
+    await store.connection.commit()
     return store
 
 
@@ -2293,7 +2319,7 @@ async def test_v24_upgrade_keeps_a_closed_faulted_run_and_allows_its_export(
     db = tmp_path / "v23.sqlite3"
     monkeypatch.setattr(store_module, "MIGRATIONS", MIGRATIONS[:23])
     old = RoastStore(db_path=db)
-    await seeded_store(old)
+    await historical_seeded_store(old)
     await old.complete_run(
         run_id="run-1",
         outcome="faulted",
@@ -2306,7 +2332,7 @@ async def test_v24_upgrade_keeps_a_closed_faulted_run_and_allows_its_export(
     upgraded = RoastStore(db_path=db)
     await upgraded.initialize()
     try:
-        assert await upgraded.schema_version() == 24 == len(MIGRATIONS)
+        assert await upgraded.schema_version() == 25 == len(MIGRATIONS)
         before = await upgraded.read_run("run-1")
         assert before is not None and before.export_manifest is None
         assert before.fault_reason is not None and "241.0" in before.fault_reason
@@ -3551,7 +3577,7 @@ async def test_v11_tastings_table_is_a_pure_addition(
     await old.initialize()
     try:
         assert await old.schema_version() == 10
-        await seeded_store(old)
+        await historical_seeded_store(old)
         await old.complete_run(run_id="run-1", outcome="completed", agent_phase=RoastPhase.COMPLETE)
     finally:
         await old.close()
@@ -11745,9 +11771,7 @@ async def test_v22_upgrade_preserves_all_v21_state(
         await old.initialize()
         await old.begin_process_epoch("predecessor")
         await old.begin_process_restart_clearance("predecessor")
-        await old.create_run(
-            run_id="b" * 32, profile=PROFILE, config=AppConfig(), agent_phase=RoastPhase.STARTING
-        )
+        await historical_seeded_store(old, run_id="b" * 32)
         await old.complete_run(run_id="b" * 32, outcome="faulted", agent_phase=RoastPhase.FAULTED)
         await old.connection.execute(
             "INSERT INTO fault_control_lease "
@@ -11763,8 +11787,11 @@ async def test_v22_upgrade_preserves_all_v21_state(
     new = RoastStore(path)
     try:
         await new.initialize()
-        assert await new.schema_version() == 24
-        assert [await fetch_one(new, "SELECT * FROM " + table) for table in tables] == before
+        assert await new.schema_version() == 25
+        assert [await fetch_one(new, "SELECT * FROM " + table) for table in tables] == [
+            before[0] + (None,),
+            *before[1:],
+        ]
         assert await fetch_one(new, "SELECT COUNT(*) FROM start_attempt_hold") == (0,)
     finally:
         await new.close()

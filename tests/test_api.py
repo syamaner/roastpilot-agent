@@ -14075,6 +14075,7 @@ async def test_slow_draft_bean_from_url_does_not_block_start_roast(
         config: AppConfig,
         agent_phase: RoastPhase,
         started_at_utc: str | None = None,
+        test_run: bool | None = None,
     ) -> None:
         assert cleanup_finished.is_set(), "draft cancellation must drain before persistence"
         await original_create_run(
@@ -14083,6 +14084,7 @@ async def test_slow_draft_bean_from_url_does_not_block_start_roast(
             config=config,
             agent_phase=agent_phase,
             started_at_utc=started_at_utc,
+            test_run=test_run,
         )
 
     monkeypatch.setattr("roastpilot_agent.api.draft_bean_profile_from_url", slow_draft)
@@ -15984,3 +15986,58 @@ async def test_start_hold_human_owned_read_does_not_delay_emergency_dispatch(
         finally:
             monkeypatch.undo()
             await service.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_marked_start_revocation_retains_provenance(
+    store: RoastStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An e-stop during create_run leaves no live row or fabricated session identity."""
+    mcp = _ExactFaultMCP([_reading(178.0, 185.0)])
+    service = RoastService(
+        store,
+        roaster=mcp,
+        advisor=FakeAdvisor([], default_decision=_live_decision()),
+        run_loop=False,
+    )
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    created_run_id: str | None = None
+    original_create_run = store.create_run
+
+    async def create_then_block(**kwargs: Any) -> None:
+        nonlocal created_run_id
+        created_run_id = cast(str, kwargs["run_id"])
+        await original_create_run(**kwargs)
+        entered.set()
+        await release.wait()
+
+    monkeypatch.setattr(store, "create_run", create_then_block)
+    starting = asyncio.create_task(
+        service.start_roast(_profile(name="Persisted then revoked"), test_run=True)
+    )
+    await asyncio.wait_for(entered.wait(), timeout=1.0)
+    stopped = await service.submit_fault_controls_action(
+        FaultControlsActionRequest(action=OperatorAction.EMERGENCY_STOP)
+    )
+    assert stopped.result == "failed"
+    release.set()
+
+    with pytest.raises(RoastRunConflictError, match="superseded by an emergency-stop"):
+        await asyncio.wait_for(starting, timeout=1.0)
+    assert created_run_id is not None
+    retired = await store.read_run(created_run_id)
+    assert retired is not None
+    assert retired.outcome == "aborted"
+    assert retired.agent_phase is RoastPhase.STARTING
+    assert retired.completed_at_utc is not None
+    assert service.active_run_id is None
+    assert mcp.commands() == []
+
+    async with store.connection.execute(
+        "SELECT test_run FROM roast_runs WHERE id=?", (created_run_id,)
+    ) as cursor:
+        row = await cursor.fetchone()
+        assert row is not None and tuple(row) == (1,)
+    assert "test_run" not in type(retired).model_fields

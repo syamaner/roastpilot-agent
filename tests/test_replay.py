@@ -1690,3 +1690,14 @@ async def test_trim_engages_once_no_flip_flop_on_session2_replay(tmp_path: Path)
         assert heats[-1] == 65  # held trimmed into the FC hand-off (no snap-back)
     finally:
         await source.aclose()
+
+
+@pytest.mark.asyncio
+async def test_replay_marker_stays_unknown(session2: tuple[RoastService, ReplaySource]) -> None:
+    service, source = session2
+    await source.step(1)
+    async with service._store.connection.execute(  # pyright: ignore[reportPrivateUsage]
+        "SELECT test_run FROM roast_runs WHERE id=?", (source.run_id,)
+    ) as cursor:
+        row = await cursor.fetchone()
+        assert row is not None and tuple(row) == (None,)

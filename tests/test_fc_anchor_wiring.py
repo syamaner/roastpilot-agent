@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
-from roastpilot_agent.config import ControllerConfig, FcAnchorConfig
+from roastpilot_agent.config import AppConfig, ControllerConfig, FcAnchorConfig
 from roastpilot_agent.fc_prediction import AnchorState, FcPredictionSnapshot
 from roastpilot_agent.models import FirstCrackSource, RoastPhase, RoastTelemetry
 from roastpilot_agent.store import RoastStore
@@ -316,19 +318,44 @@ async def test_v23_upgrade_keeps_existing_rows_null_and_checks_the_state(
 
     from roastpilot_agent import store as store_module
     from roastpilot_agent.store import MIGRATIONS
+    from tests.test_store import PROFILE as STORE_PROFILE
 
     db = tmp_path / "v22.sqlite3"
     monkeypatch.setattr(store_module, "MIGRATIONS", MIGRATIONS[:22])
     old = RoastStore(db_path=db)
-    await seeded_store(old)
-    await old.connection.execute(
-        "INSERT INTO telemetry_snapshots (run_id, tick, recorded_at_utc, elapsed_seconds,"
-        " agent_phase, bean_temp_c, env_temp_c) VALUES"
-        " ('run-1', 1, '2026-11-23T00:00:00+00:00', 1.0, 'roasting_pre_first_crack', 150, 200)"
-    )
-    await old.connection.commit()
-    assert await old.schema_version() == 22
-    await old.close()
+    await old.initialize()
+    try:
+        config = AppConfig()
+        now = datetime.now(UTC).isoformat()
+        frozen_config = json.dumps(
+            {
+                "controller": config.controller.model_dump(mode="json"),
+                "safety": config.safety.model_dump(mode="json"),
+            },
+            sort_keys=True,
+        )
+        await old.connection.execute(
+            "INSERT INTO roast_runs (id, agent_phase, profile_json, config_json,"
+            " started_at_utc, created_at_utc, updated_at_utc) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                "run-1",
+                RoastPhase.STARTING.value,
+                STORE_PROFILE.model_dump_json(),
+                frozen_config,
+                now,
+                now,
+                now,
+            ),
+        )
+        await old.connection.execute(
+            "INSERT INTO telemetry_snapshots (run_id, tick, recorded_at_utc, elapsed_seconds,"
+            " agent_phase, bean_temp_c, env_temp_c) VALUES"
+            " ('run-1', 1, '2026-11-23T00:00:00+00:00', 1.0, 'roasting_pre_first_crack', 150, 200)"
+        )
+        await old.connection.commit()
+        assert await old.schema_version() == 22
+    finally:
+        await old.close()
     monkeypatch.setattr(store_module, "MIGRATIONS", MIGRATIONS[:23])
     upgraded = RoastStore(db_path=db)
     await upgraded.initialize()

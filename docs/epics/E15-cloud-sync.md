@@ -62,7 +62,7 @@ one-PR implementation contracts.
 
 | Order | Unit | Scope (Plan §11) | Depends on | Predicted reviewers | Tracking issue(s) | Status |
 |---|---|---|---|---|---|---|
-| 1 | E15-E1m | Start/API/SPA marker capture; immutable local persistence; no export field or control change | A0 | Safety, schema-migration, ui-reviewer, qa | #957 | not started |
+| 1 | E15-E1m | Start/API/SPA marker capture; immutable local persistence; no export field or control change | A0 | Safety, schema-migration, ui-reviewer, qa | #957 | delivered (software, hardware-free; feature off) |
 | 2 | E15-E1 | Closed curated export, fail-closed eligibility including marker exclusion, consent and intent merge | A0, E1m, C1 contract | Security, qa, privacy | #957 | not started |
 | 3 | E15-E2 | Durable latest-intent and acknowledgement outbox persistence | E1 | Qa, schema-migration | #958 | not started |
 | 4 | E15-E3 | D97 Snowflake connector write adapter; credentials by env-var name only | E1, C2 contract | Security | #956, #958 | not started |
@@ -145,7 +145,7 @@ The existing active epic pointer and epic order remain unchanged.
 | Story | Title | Status |
 |---|---|---|
 | E15-A0 | Epic and registry documentation/state | this PR; docs/state only |
-| E15-E1m | Roast-start marker | not started |
+| E15-E1m | Roast-start marker | delivered (software, hardware-free; feature off) |
 | E15-E1 | Curated export, eligibility, consent and intent merge | not started |
 | E15-E2 | Durable outbox persistence | not started |
 | E15-E3 | D97 connector write adapter | not started |
@@ -155,5 +155,5 @@ The existing active epic pointer and epic order remain unchanged.
 | E15-E7 | HTTP review reads and cache | not started |
 | E15-E8 | Idle reference refresh and cached-only prepare | not started |
 
-Epic status: **open**. A0 is documentation/state only; no implementation unit
-has started; the feature is off.
+Epic status: **open**. A0 is documentation/state only; E1m is delivered in
+software (hardware-free), E1 remains pending, and the feature is off.

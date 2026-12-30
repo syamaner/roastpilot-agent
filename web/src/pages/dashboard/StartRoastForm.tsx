@@ -21,7 +21,7 @@
  * authority (the server's `SafetyLimits` + pydantic bounds are).
  */
 
-import { useMemo, useState } from "react";
+import { useId, useMemo, useState } from "react";
 
 import { ApiError } from "@/lib/api";
 import { cn } from "@/lib/cn";
@@ -41,7 +41,7 @@ import { BeanProfilePicker } from "./BeanProfilePicker";
 export interface StartRoastFormProps {
   /** Submit the assembled profile. Resolves on 201; rejects (ApiError) on
    *  4xx/5xx — e.g. 409 when a roast is already active. Wired to `api.startRoast`. */
-  onStart: (profile: RoastProfile) => Promise<unknown>;
+  onStart: (profile: RoastProfile, testRun: boolean) => Promise<unknown>;
   /** The saved bean-profile library (from `useBeanProfiles`). */
   profiles?: BeanProfile[];
   /** Whether the library query is still loading. */
@@ -55,6 +55,8 @@ export interface StartRoastFormProps {
   onUpdateProfile?: (id: string, input: BeanProfileInput) => Promise<BeanProfile>;
   /** Archive a saved profile (wired to `useDeleteBeanProfile`); omit to hide it. */
   onArchiveProfile?: (id: string) => Promise<unknown>;
+  testRun?: boolean;
+  onTestRunChange?: (value: boolean) => void;
   className?: string;
 }
 
@@ -71,7 +73,13 @@ export function StartRoastForm({
   onUpdateProfile,
   onArchiveProfile,
   className,
+  testRun: controlledTestRun,
+  onTestRunChange,
 }: StartRoastFormProps): React.JSX.Element {
+  const testRunHintId = useId();
+  const [localTestRun, setLocalTestRun] = useState(false);
+  const testRun = controlledTestRun ?? localTestRun;
+  const setTestRun = onTestRunChange ?? setLocalTestRun;
   // The bean fields (filled from a selected profile, or entered manually).
   const [draft, setDraft] = useState<BeanProfileDraft>(DEFAULT_BEAN_PROFILE_DRAFT);
   const [errors, setErrors] = useState<BeanProfileErrors>({});
@@ -91,6 +99,10 @@ export function StartRoastForm({
     for (const p of profiles) map.set(p.id, p);
     return map;
   }, [profiles]);
+
+  if ((controlledTestRun === undefined) !== (onTestRunChange === undefined)) {
+    throw new Error("testRun and onTestRunChange must be provided together.");
+  }
 
   // Selecting a saved profile FILLS the bean fields and pre-fills the per-roast
   // weight from its default; "" returns to manual entry without wiping the form.
@@ -140,7 +152,7 @@ export function StartRoastForm({
     const profile: RoastProfile = { ...beanFields, bean_weight_grams: weightValue };
 
     try {
-      await onStart(profile);
+      await onStart(profile, testRun);
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
         setSubmitError("A roast is already active. Reload to view it.");
@@ -241,6 +253,23 @@ export function StartRoastForm({
             hint="This roast only — adjustable per roast"
             testIdPrefix="start-roast"
           />
+          <div className="flex flex-col gap-1 sm:col-span-2">
+            <label className="flex items-center gap-2 text-sm">
+              <input
+                type="checkbox"
+                data-testid="start-roast-test-run"
+                checked={testRun}
+                disabled={submitting || modal !== null}
+                aria-describedby={testRunHintId}
+                className="h-4 w-4 rounded border-input bg-background accent-roast-coffee"
+                onChange={(event) => setTestRun(event.target.checked)}
+              />
+              Test run (for example a dry run)
+            </label>
+            <p id={testRunHintId} className="text-xs text-muted-foreground">
+              Recorded with this run; cannot be changed after start.
+            </p>
+          </div>
         </fieldset>
 
         {/* The real-heat note: starting commands the roaster to preheat. */}
