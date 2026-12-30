@@ -195,6 +195,17 @@ def test_revision_ceiling_fails_closed() -> None:
     assert field(s, RATING).status is FieldStatus.NO_INTENT
 
 
+def test_revision_maximum_is_exact_and_issuable() -> None:
+    assert MAX_REVISION == 9_007_199_254_740_991
+    s = fresh()
+    s = replace(
+        s, fields=(s.fields[0], s.fields[1], FieldState(LEARNING, True, MAX_REVISION - 1, 0, 0))
+    )
+    issued = s.edit(contributed_to_learning=False)
+    assert candidate(issued) == PatchCandidate(s.roast_key, LEARNING, MAX_REVISION, False)
+    assert field(issued).status is FieldStatus.PENDING
+
+
 def test_edit_after_server_ahead_exceeds_observed() -> None:
     s = learning_two()
     s, _ = s.apply_receipt(receipt(candidate(s), STALE, 9))
@@ -437,6 +448,28 @@ def test_public_types_frozen() -> None:
         del note._text  # pyright: ignore[reportPrivateUsage]
 
 
+def test_private_note_reinitialisation_preserves_every_alias() -> None:
+    original, replacement = "SECRET-NOTE-original", "SECRET-NOTE-replacement"
+    note = PrivateNote(original)
+    original_hash = hash(note)
+    s = fresh().edit(operator_notes=note)
+    c = candidate(s, NOTES)
+    r = receipt(c)
+    alias = asdict(s)["fields"][1]["value"]
+    assert alias is note
+    with pytest.raises(AttributeError, match="^immutable private note$") as caught:
+        note.__init__(replacement)
+    assert note.reveal() == alias.reveal() == original
+    assert hash(note) == original_hash == hash(PrivateNote(original))
+    expected = fresh().edit(operator_notes=PrivateNote(original))
+    assert s == expected
+    assert c == candidate(expected, NOTES)
+    assert r == receipt(candidate(expected, NOTES))
+    for obj in (note, alias, s, c, r, caught.value):
+        assert original not in repr(obj) and replacement not in repr(obj)
+        assert original not in str(obj) and replacement not in str(obj)
+
+
 def test_note_never_leaks() -> None:
     secret = "SECRET-NOTE-7f3a"
     note = PrivateNote(secret)
@@ -546,8 +579,24 @@ def test_late_rejection_after_ack_no_downgrade() -> None:
     s = fresh()
     c = candidate(s)
     s, _ = s.apply_receipt(receipt(c))
-    s, _ = s.apply_receipt(receipt(c, REJECTED))
+    s, effect = s.apply_receipt(receipt(c, REJECTED))
     assert field(s).status is FieldStatus.SYNCED
+    assert effect is ReceiptEffect.IGNORED
+
+
+@pytest.mark.parametrize("success", [APPLIED, PatchOutcome.ALREADY_APPLIED])
+def test_older_success_preserves_current_rejection(success: PatchOutcome) -> None:
+    s = learning_two()
+    s, _ = s.apply_receipt(receipt(candidate(s), REJECTED, 2))
+    old = receipt(candidate(fresh()), success)
+    updated, effect = s.apply_receipt(old)
+    assert field(updated) == FieldState(LEARNING, False, 2, 1, 2, Blocker.REJECTED_VALUE)
+    assert field(updated).status is FieldStatus.REJECTED
+    assert effect is ReceiptEffect.OLDER_ACKNOWLEDGED
+    assert not updated.pending_candidates()
+    duplicate, effect = updated.apply_receipt(old)
+    assert duplicate == updated
+    assert effect is ReceiptEffect.IGNORED
 
 
 def test_rejection_then_ack_syncs() -> None:

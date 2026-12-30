@@ -101,6 +101,8 @@ class PrivateNote:
 
     def __init__(self, text: str) -> None:
         """Store exact string text, including the empty string."""
+        if hasattr(self, "_text"):
+            raise AttributeError("immutable private note")
         if type(text) is not str:
             raise InvalidValueError("invalid private note")
         object.__setattr__(self, "_text", text)
