@@ -33,6 +33,8 @@ from roastpilot_agent.ambient_evidence import (
     AmbientDoctrineEvidence,
     derive_ambient_doctrine_evidence,
 )
+from roastpilot_agent.cloud_sync.application import SavedRunFacts
+from roastpilot_agent.cloud_sync.eligibility import EvidenceGap
 from roastpilot_agent.cloud_sync.intent import ABSENT, Absent, ConsentSnapshot
 from roastpilot_agent.config import AppConfig, ControllerConfig, SafetyLimits
 from roastpilot_agent.fc_prediction import FcPredictionSnapshot
@@ -3488,6 +3490,37 @@ class RoastStore:
             ),
         )
         await self._commit_connection(self.connection)
+
+    @_bounded(_StorageAccess.READ)
+    async def read_export_facts(self, run_id: str) -> SavedRunFacts | None:
+        """Read private saved export facts without interpreting logs or provenance."""
+        cursor = await self.connection.execute(
+            "SELECT r.id, r.completed_at_utc, r.outcome, r.agent_phase, r.test_run,"
+            " r.cloud_enrolled, r.learning_consent, r.mcp_session_id, r.profile_json,"
+            " EXISTS(SELECT 1 FROM roast_runs other WHERE other.id != r.id"
+            " AND other.mcp_session_id = r.mcp_session_id) AS shared_session"
+            " FROM roast_runs r WHERE r.id = ?",
+            (run_id,),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        try:
+            profile = RoastProfile.model_validate_json(row["profile_json"])
+        except (ValueError, TypeError):
+            profile = EvidenceGap.INVALID
+        return SavedRunFacts(
+            run_id=row["id"],
+            completed=row["completed_at_utc"] is not None,
+            outcome=row["outcome"],
+            phase=row["agent_phase"],
+            marker=row["test_run"],
+            cloud_enrolled=row["cloud_enrolled"],
+            learning_consent=row["learning_consent"],
+            session=row["mcp_session_id"],
+            shared_session=bool(row["shared_session"]),
+            profile=profile,
+        )
 
     @_bounded(_StorageAccess.READ)
     async def count_completed_runs_for_origin(self, origin_slug: str) -> int:
