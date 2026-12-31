@@ -60,7 +60,7 @@ from roastpilot_agent.cloud_sync.eligibility import (
 from roastpilot_agent.models import RoastStyle
 from roastpilot_agent.store import RoastStore
 from tests.test_api import _profile
-from tests.test_cloud_sync_enrolment import finish, start
+from tests.test_cloud_sync_enrolment import finish, set_default, start
 from tests.test_store import fetch_one
 
 pytest_plugins = ["tests.test_cloud_sync_enrolment"]
@@ -557,8 +557,8 @@ async def test_evidence_port_contract(source_class: Any) -> None:
 
 @pytest.mark.asyncio
 async def test_duplicate_session_blocks_both_runs(store: RoastStore) -> None:
+    await set_default(store, True)
     for run_id in (RUN, "b" * 32):
-        from roastpilot_agent.cloud_sync.intent import ConsentSnapshot
         from roastpilot_agent.config import AppConfig
         from roastpilot_agent.models import RoastPhase
 
@@ -567,7 +567,7 @@ async def test_duplicate_session_blocks_both_runs(store: RoastStore) -> None:
             profile=_profile(),
             config=AppConfig(),
             agent_phase=RoastPhase.STARTING,
-            enrolment=ConsentSnapshot(True),
+            enrol=True,
             test_run=False,
         )
         await store.complete_run(
@@ -673,7 +673,6 @@ async def test_private_values_absent_everywhere(
 ) -> None:
     from roastpilot_agent.advisor import FakeAdvisor
     from roastpilot_agent.api import RoastService
-    from roastpilot_agent.cloud_sync.intent import ConsentSnapshot
     from roastpilot_agent.models import SseEventType
     from tests.conftest import FakeClock
     from tests.test_api import _live_decision
@@ -696,6 +695,7 @@ async def test_private_values_absent_everywhere(
                 result["events"] = []
             return result
 
+    await set_default(store, False)
     wire = PrivacyWire()
     wire.session = "disjoint-private-session-identity"
     control = adapter(wire)
@@ -707,7 +707,7 @@ async def test_private_values_absent_everywhere(
         advisor=advisor,
         clock=clock,
         run_loop=False,
-        _start_enrolment=ConsentSnapshot(False),
+        _enrol_new_runs=True,
     )
     queue = service.events.subscribe()
     public: list[Any] = []
@@ -801,18 +801,16 @@ async def test_private_sql_parameters_redact_real_driver_debug(
     import logging
 
     from roastpilot_agent.api import RoastService
-    from roastpilot_agent.cloud_sync.intent import ConsentSnapshot
     from roastpilot_agent.models import OperatorRatingRequest
     from tests.test_cloud_sync_enrolment import Wire, adapter, export_result
 
+    await set_default(store, True)
     session = "sql-private-session-sentinel"
     note = "sql-private-note-sentinel"
     wire = Wire()
     wire.session = session
     control = adapter(wire)
-    service = RoastService(
-        store, roaster=control, run_loop=False, _start_enrolment=ConsentSnapshot(True)
-    )
+    service = RoastService(store, roaster=control, run_loop=False, _enrol_new_runs=True)
 
     class Exporter:
         async def export_roast_log(self) -> Any:
@@ -877,7 +875,6 @@ async def test_new_run_completed_before_older_duplicate_stays_blocked(
     tmp_path: Any, pause: str
 ) -> None:
     from roastpilot_agent.api import RoastService
-    from roastpilot_agent.cloud_sync.intent import ConsentSnapshot
     from tests.test_cloud_sync_enrolment import Wire, adapter
 
     path = tmp_path / "pending.sqlite3"
@@ -892,9 +889,8 @@ async def test_new_run_completed_before_older_duplicate_stays_blocked(
     wire.pause = None
     db = RoastStore(path)
     await db.initialize()
-    service = RoastService(
-        db, roaster=control, run_loop=False, _start_enrolment=ConsentSnapshot(True)
-    )
+    await set_default(db, True)
+    service = RoastService(db, roaster=control, run_loop=False, _enrol_new_runs=True)
     try:
         detail = await service.start_roast(_profile(), test_run=False)
         await finish(service)
