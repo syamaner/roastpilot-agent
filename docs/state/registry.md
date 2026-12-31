@@ -3973,3 +3973,19 @@ Start/API/SPA capture a strict test-run choice as immutable local provenance.
 Software delivered with hardware-free tests; cloud sync remains off. E1,
 G1–G6 and activation remain pending; #957 stays open. No upload, eligibility,
 real-roaster or readiness claim. The active pointer and A0 history are unchanged.
+
+
+**31 Dec 2026 — E15-E1 offline curated export (Refs #957):**
+E1 is delivered in software, offline, with the feature off and no production
+evidence source. The independent code-stage audit accepted
+`ec734677776446cae41b1977ca6168f41cb2a566`; focused hardware-free behavioural tests,
+changed-line branch coverage and guard mutations support this bounded delivery.
+Private start enrolment and copied consent stay immutable; historical rows receive
+no backfill, and recovery remains local without demonstrable fresh Start identity.
+The create draft uses only approved public metadata and a verified summary; curve
+proof remains independent. Omitted rating notes preserve the saved note and explicit
+null clears it. The MCP producer's purpose, origin, event-absence and ordered-sample
+proof and E2+ durable intent/outbox, delivery and settings remain dependencies; slug
+and artifact policy remain unresolved. No upload, activation, production, live-cloud
+or hardware-readiness claim. #957 stays open. The active pointer and existing
+history are unchanged.
