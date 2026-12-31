@@ -57,6 +57,7 @@ from roastpilot_agent.cloud_sync.eligibility import (
     Undetermined,
     cloud_run_key,
 )
+from roastpilot_agent.models import RoastStyle
 from roastpilot_agent.store import RoastStore
 from tests.test_api import _profile
 from tests.test_cloud_sync_enrolment import finish, start
@@ -169,6 +170,18 @@ def test_metadata_closed_fields() -> None:
             "country": "private-country",
             "source_url": "https://private.invalid",
             "altitude_m": 987,
+            "bean_species": "robusta",
+            "is_blend": True,
+            "processing": "anaerobic",
+            "charge_guidance_min_c": 173.0,
+            "charge_guidance_max_c": 198.0,
+            "initial_heat_percent": 94,
+            "initial_fan_percent": 67,
+            "pre_fc_heat": 91,
+            "pre_fc_fan": 41,
+            "target_drop_temp_c": 211.0,
+            "target_development_percent": 17.0,
+            "first_crack_bean_temp_c": 180.0,
         }
     )
     metadata = curate_metadata(profile)
@@ -178,6 +191,18 @@ def test_metadata_closed_fields() -> None:
     assert all(
         v not in repr(metadata)
         for v in ("private-description", "private-farm", "private-country", "private.invalid")
+    )
+    assert "987" not in repr(metadata)
+    assert "robusta" not in repr(metadata)
+    assert "anaerobic" not in repr(metadata)
+    output = CreateDraft(metadata, summary()).to_fields()
+    assert "altitude_m" not in output
+    assert (
+        not (
+            set(type(profile).model_fields)
+            - {"name", "bean_origin", "bean_varietal", "bean_weight_grams", "roast_style"}
+        )
+        & output.keys()
     )
     assert set(metadata.__dataclass_fields__) == {
         "bean_origin",
@@ -230,8 +255,21 @@ def test_metadata_constructor_guards(level: str) -> None:
         PublicRoastMetadata("Origin", "Varietal", 250, "Name", level)
 
 
-def test_draft_exact_keys_and_baseline() -> None:
-    metadata = curate_metadata(_profile())
+@pytest.mark.parametrize("populated", [False, True])
+def test_draft_exact_keys_and_baseline(populated: bool) -> None:
+    profile = _profile()
+    if populated:
+        profile = type(profile).model_validate(
+            {
+                **profile.model_dump(),
+                "bean_origin": "Distinct public origin",
+                "bean_varietal": "Distinct public varietal",
+                "bean_weight_grams": 287.5,
+                "name": "Distinct public profile",
+                "roast_style": RoastStyle.DARK,
+            }
+        )
+    metadata = curate_metadata(profile)
     assert isinstance(metadata, PublicRoastMetadata)
     draft = CreateDraft(metadata, summary())
     fields = draft.to_fields()
@@ -248,6 +286,11 @@ def test_draft_exact_keys_and_baseline() -> None:
         "roasted_at_utc",
         "summary",
     }
+    assert fields["bean_origin"] == profile.bean_origin
+    assert fields["bean_varietal"] == profile.bean_varietal
+    assert fields["bean_weight_g"] == profile.bean_weight_grams
+    assert fields["profile_name"] == profile.name
+    assert fields["roast_level"] == ("dark" if populated else None)
     assert fields["operator_rating"] is fields["operator_notes"] is None
     assert fields["contributed_to_learning"] is False
     assert fields["visibility"] == "unlisted"

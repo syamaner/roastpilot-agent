@@ -18,7 +18,7 @@ from roastpilot_agent.api import RoastService, create_app
 from roastpilot_agent.cloud_sync.intent import ConsentSnapshot
 from roastpilot_agent.config import AppConfig
 from roastpilot_agent.mcp_client import RoasterControlAdapter, RoasterMCPClient, RunStartIdentity
-from roastpilot_agent.models import RoastPhase
+from roastpilot_agent.models import RoastEventKind, RoastPhase
 from roastpilot_agent.store import MIGRATIONS, RoastStore
 from tests.test_api import _profile
 from tests.test_mcp_client import CANNED
@@ -349,25 +349,55 @@ async def test_export_failure_keeps_binding(store: RoastStore, export: str) -> N
 @pytest.mark.asyncio
 @pytest.mark.parametrize("ready", [True, False])
 async def test_export_mismatch_unbinds_only(store: RoastStore, ready: bool) -> None:
-    service, _, _, _ = await start(store)
+    import json
 
-    result = export_result("foreign-private", ready)
+    expected = {
+        "log_dir": "local",
+        "jsonl_path": "local/a",
+        "csv_path": "local/b",
+        "summary_path": "local/c",
+        "ready": ready,
+        "note": "",
+    }
+    observations: list[tuple[object, ...]] = []
+    for mismatched in (False, True):
+        service, _, wire, run_id = await start(store)
+        result = export_result("foreign-private" if mismatched else wire.session, ready)
 
-    class Exporter:
-        async def export_roast_log(self) -> Any:
-            return result
+        class Exporter:
+            def __init__(self, value: Any) -> None:
+                self.value = value
 
-    assert service.runner is not None
-    service.runner._exporter = Exporter()
-    await finish(service)
-    assert await fetch_one(store, "SELECT mcp_session_id, outcome FROM roast_runs") == (
-        None,
-        "completed",
-    )
-    row = await fetch_one(store, "SELECT export_manifest_json FROM roast_runs")
-    assert "foreign-private" not in str(row)
-    assert "session_id" not in str(row)
-    await service.shutdown()
+            async def export_roast_log(self) -> Any:
+                return self.value
+
+        assert service.runner is not None
+        service.runner._exporter = Exporter(result)
+        await finish(service)
+        assert await fetch_one(
+            store, "SELECT mcp_session_id, outcome FROM roast_runs WHERE id=?", (run_id,)
+        ) == (None if mismatched else wire.session, "completed")
+        row = await fetch_one(
+            store, "SELECT export_manifest_json FROM roast_runs WHERE id=?", (run_id,)
+        )
+        assert row is not None and isinstance(row[0], str)
+        assert json.loads(row[0]) == expected
+        assert "foreign-private" not in str(row)
+        assert "session_id" not in str(row)
+        emitted = [
+            event
+            for event in service.runner._emitter.peek()
+            if event.kind is RoastEventKind.LOGS_EXPORTED
+        ]
+        assert len(emitted) == 1
+        event = emitted[0]
+        assert event.kind is RoastEventKind.LOGS_EXPORTED
+        assert event.payload == expected
+        assert "foreign-private" not in repr(event.payload)
+        assert "session_id" not in repr(event.payload)
+        observations.append((row, event.kind, event.payload))
+        await service.shutdown()
+    assert observations[0] == observations[1]
 
 
 @pytest.mark.asyncio
@@ -1160,3 +1190,45 @@ async def test_pending_counter_only_tracks_enabled_starts(tracked: bool, pause: 
     assert control._run_identity_pending == 0
     if not tracked:
         assert control._run_identity_history == {}
+
+
+@pytest.mark.asyncio
+async def test_enrolled_faulted_runner_never_binds_session(
+    store: RoastStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from roastpilot_agent.models import OperatorAction, OperatorActionRequest
+    from tests.test_api import _await_durable_open_fault_lease, _d212_request, _fault_ack_state
+
+    service, control, wire, run_id = await start(store)
+    assert control.run_start_identity.session_id == wire.session
+    assert service.runner is not None
+    await service.submit_operator_action(
+        run_id,
+        OperatorActionRequest(
+            action=OperatorAction.EMERGENCY_STOP, payload={"reason": "synthetic"}
+        ),
+    )
+    assert not await service.runner.tick_once()
+    assert service.runner._controller.phase is RoastPhase.FAULTED
+    assert await fetch_one(
+        store, "SELECT cloud_enrolled, mcp_session_id FROM roast_runs WHERE id=?", (run_id,)
+    ) == (1, None)
+    await _await_durable_open_fault_lease(service, store, run_id)
+    monkeypatch.setattr(
+        control,
+        "read_fault_acknowledgement_state",
+        AsyncMock(return_value=_fault_ack_state(session_id=wire.session)),
+    )
+    assert (
+        await service.submit_operator_action(run_id, _d212_request(service))
+    ).result == "accepted"
+    assert await service.runner.tick_once()
+    assert await fetch_one(
+        store,
+        "SELECT outcome, cloud_enrolled, mcp_session_id FROM roast_runs WHERE id=?",
+        (run_id,),
+    ) == ("faulted", 1, None)
+    assert control.run_start_identity.session_id == wire.session
+    await service.shutdown()
