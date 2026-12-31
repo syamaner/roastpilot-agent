@@ -474,7 +474,7 @@ async def test_late_duplicate_invalidates_current_identity() -> None:
     roaster.reset_session_identity_for_new_run()
     wire.pause = None
     await roaster.start_session()
-    assert roaster.run_start_identity.session_id == wire.session
+    assert roaster.run_start_identity.session_id is None
     wire.release.set()
     await old
     assert roaster.run_start_identity.session_id is None
@@ -932,3 +932,231 @@ async def test_late_duplicate_of_older_session_keeps_unrelated_current_claim() -
     wire.release.set()
     await old
     assert control.run_start_identity.session_id == "unrelated-current"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pause", ["set_recording_metadata", "start_roast_session"])
+@pytest.mark.parametrize("reset", [False, True])
+async def test_pending_start_withholds_until_distinct_resolution(pause: str, reset: bool) -> None:
+    wire = Wire()
+    control = adapter(wire)
+    wire.pause = pause
+    old = asyncio.create_task(control.start_session(recording_origin="bean", recording_roast_num=1))
+    await wire.entered.wait()
+    if reset:
+        control.reset_session_identity_for_new_run()
+    wire.pause = None
+    wire.session = "current"
+    await control.start_session()
+    assert control.run_start_identity.session_id is None
+    wire.release.set()
+    await old
+    assert control._run_identity_pending == 0
+    # Metadata resumes before Start captures its result; same epoch agrees,
+    # whereas a prior epoch returning the same ID contradicts the new run.
+    expected = "current" if reset and pause == "start_roast_session" else None
+    if not reset and pause == "set_recording_metadata":
+        expected = "current"
+    assert control.run_start_identity.session_id == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["exception", "cancelled"])
+@pytest.mark.parametrize("pause", ["set_recording_metadata", "start_roast_session"])
+async def test_uncertain_start_never_releases_identity(failure: str, pause: str) -> None:
+    error = RuntimeError("synthetic Start failure")
+
+    class FailingWire(Wire):
+        async def __call__(self, tool: str, args: dict[str, object]) -> Any:
+            value = await super().__call__(tool, args)
+            if tool == "start_roast_session":
+                raise error
+            return value
+
+    wire = FailingWire()
+    wire.pause = pause
+    control = adapter(wire)
+    task = asyncio.create_task(
+        control.start_session(recording_origin="bean", recording_roast_num=1)
+    )
+    await wire.entered.wait()
+    if failure == "cancelled":
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        # Fail the pending underlying call with the original exception object.
+        wire.release.set()
+        with pytest.raises(RuntimeError) as raised:
+            await task
+        assert raised.value is error
+    control.reset_session_identity_for_new_run()
+    wire = Wire()
+    control._client = RoasterMCPClient(wire)
+    wire.pause = None
+    wire.session = "later"
+    await control.start_session()
+    assert control.run_started_session_id == "later"
+    assert control.run_start_identity.session_id is None
+    assert control._run_identity_pending == 1
+
+
+@pytest.mark.asyncio
+async def test_reset_does_not_forget_same_epoch_contradiction_history() -> None:
+    wire = Wire()
+    control = adapter(wire)
+    await control.start_session()
+    control.reset_session_identity_for_new_run()
+    wire.session = "B"
+    await control.start_session()
+    wire.session = "private-own-start"
+    await control.start_session()
+    assert control.run_start_identity.session_id is None
+    wire.session = "B"
+    await control.start_session()
+    assert control.run_start_identity.session_id is None
+
+
+@pytest.mark.asyncio
+async def test_completed_unbound_enrolled_run_rejects_late_assignment(store: RoastStore) -> None:
+    await insert(store, enrolment=ConsentSnapshot(True))
+    await store.complete_run(run_id="run", outcome="completed", agent_phase=RoastPhase.COMPLETE)
+    with pytest.raises(aiosqlite.IntegrityError, match="normal completion"):
+        await store.complete_run(
+            run_id="run",
+            outcome="completed",
+            agent_phase=RoastPhase.COMPLETE,
+            mcp_session_id="late",
+        )
+    await store.connection.rollback()
+    assert await fetch_one(store, "SELECT outcome, mcp_session_id FROM roast_runs") == (
+        "completed",
+        None,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [" padded ", "nul\x00value", "\ud800"])
+async def test_runner_rejects_malformed_source_identity(store: RoastStore, value: str) -> None:
+    service, control, _, _ = await start(store)
+    assert service.runner is not None
+    service.runner._start_identity_source = lambda: RunStartIdentity(
+        control._run_identity_epoch, value
+    )
+    await finish(service)
+    assert await fetch_one(store, "SELECT outcome, mcp_session_id FROM roast_runs") == (
+        "completed",
+        None,
+    )
+    await service.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", [True, False])
+@pytest.mark.parametrize("ready", [True, False])
+async def test_export_without_session_preserves_manifest(
+    store: RoastStore, missing: bool, ready: bool
+) -> None:
+    import json
+    from types import SimpleNamespace
+
+    service, _, wire, _ = await start(store)
+    result = SimpleNamespace(
+        log_dir="local", jsonl_path="a", csv_path="b", summary_path="c", ready=ready, note=""
+    )
+    if not missing:
+        result.session_id = None
+
+    class Exporter:
+        async def export_roast_log(self) -> Any:
+            return result
+
+    assert service.runner is not None
+    service.runner._exporter = Exporter()
+    await finish(service)
+    row = await fetch_one(
+        store, "SELECT outcome, mcp_session_id, export_manifest_json FROM roast_runs"
+    )
+    assert row is not None and row[:2] == ("completed", None if ready else wire.session)
+    assert isinstance(row[2], str)
+    manifest = json.loads(row[2])
+    assert manifest == {
+        "log_dir": "local",
+        "jsonl_path": "a",
+        "csv_path": "b",
+        "summary_path": "c",
+        "ready": ready,
+        "note": "",
+    }
+    await service.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_second_real_run_copies_changed_consent(store: RoastStore) -> None:
+    first, control, wire, first_id = await start(store, consent=True)
+    await finish(first)
+    await first.shutdown()
+    wire.session = "second-session"
+    second = RoastService(
+        store, roaster=control, run_loop=False, _start_enrolment=ConsentSnapshot(False)
+    )
+    detail = await second.start_roast(_profile())
+    await finish(second)
+    assert await fetch_one(
+        store, "SELECT learning_consent FROM roast_runs WHERE id=?", (first_id,)
+    ) == (1,)
+    assert await fetch_one(
+        store, "SELECT learning_consent, mcp_session_id FROM roast_runs WHERE id=?", (detail.id,)
+    ) == (0, "second-session")
+    await second.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("site", ["increment", "release"])
+async def test_pending_bookkeeping_failure_preserves_start(site: str) -> None:
+    class BrokenCounter(int):
+        def __add__(self, other: int) -> int:
+            if site == "increment":
+                raise RuntimeError("private-counter")
+            return self
+
+        def __sub__(self, other: int) -> int:
+            raise RuntimeError("private-counter")
+
+    wire = Wire()
+    control = adapter(wire)
+    control._run_identity_pending = BrokenCounter(0)
+    await control.start_session()
+    assert control.run_started_session_id == wire.session
+    assert control.run_start_identity.session_id is None
+    assert control._run_identity_reason == "invalid identity history"
+    control.reset_session_identity_for_new_run()
+    control._run_identity_pending = 0
+    await control.start_session()
+    assert control.run_start_identity.session_id is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tracked", [False, True])
+@pytest.mark.parametrize("pause", ["start_roast_session", "set_recording_metadata"])
+async def test_pending_counter_only_tracks_enabled_starts(tracked: bool, pause: str) -> None:
+    wire = Wire()
+    control = adapter(wire, tracked=tracked)
+    await control.start_session()
+    assert control._run_identity_pending == 0
+    wire.pause = pause
+    task = asyncio.create_task(
+        control.start_session(recording_origin="bean", recording_roast_num=1)
+    )
+    await wire.entered.wait()
+    assert control._run_identity_pending == int(tracked)
+    assert control.run_start_identity.session_id is None
+    if not tracked:
+        assert control._run_identity_history == {}
+    control.reset_session_identity_for_new_run()
+    assert control._run_identity_pending == int(tracked)
+    wire.release.set()
+    await task
+    assert control._run_identity_pending == 0
+    if not tracked:
+        assert control._run_identity_history == {}

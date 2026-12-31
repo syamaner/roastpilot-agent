@@ -826,3 +826,70 @@ async def test_ready_result_reprs_do_not_reveal_nested_sources() -> None:
     assert curve.projection.source.session_key == SOURCE.session_key
     assert SOURCE.session_key not in repr(created)
     assert SOURCE.session_key not in repr(curve)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pause", ["start_roast_session", "set_recording_metadata"])
+async def test_new_run_completed_before_older_duplicate_stays_blocked(
+    tmp_path: Any, pause: str
+) -> None:
+    from roastpilot_agent.api import RoastService
+    from roastpilot_agent.cloud_sync.intent import ConsentSnapshot
+    from tests.test_cloud_sync_enrolment import Wire, adapter
+
+    path = tmp_path / "pending.sqlite3"
+    wire = Wire()
+    control = adapter(wire)
+    control.reset_session_identity_for_new_run()
+    wire.pause = pause
+    pending = asyncio.create_task(
+        control.start_session(recording_origin="bean", recording_roast_num=1)
+    )
+    await wire.entered.wait()
+    wire.pause = None
+    db = RoastStore(path)
+    await db.initialize()
+    service = RoastService(
+        db, roaster=control, run_loop=False, _start_enrolment=ConsentSnapshot(True)
+    )
+    try:
+        detail = await service.start_roast(_profile(), test_run=False)
+        await finish(service)
+        await service.shutdown()
+        await db.close()
+        reopened = RoastStore(path)
+        await reopened.initialize()
+        try:
+            evidence = SyntheticEvidence()
+            saved = await reopened.read_export_facts(detail.id)
+            assert saved is not None
+            good = ExportPreparation(
+                Facts(replace(saved, session=wire.session)),
+                summary=SyntheticEvidence(),
+                curve=SyntheticEvidence(),
+            )
+            assert isinstance(await good.prepare_create(detail.id), CreateReady)
+            good_curve = await good.prepare_curve(detail.id)
+            assert isinstance(good_curve, CurvePrepared)
+            assert isinstance(good_curve.projection, TelemetryReady)
+            preparation = ExportPreparation(reopened, summary=evidence, curve=evidence)
+            for resolved in (False, True):
+                if resolved:
+                    wire.release.set()
+                    await pending
+                assert await fetch_one(
+                    reopened,
+                    "SELECT outcome, mcp_session_id FROM roast_runs WHERE id=?",
+                    (detail.id,),
+                ) == ("completed", None)
+                assert isinstance(await preparation.prepare_create(detail.id), CreateWithheld)
+                assert isinstance(await preparation.prepare_curve(detail.id), CurveWithheld)
+            assert evidence.summary_calls == evidence.curve_calls == 0
+            assert control.run_start_identity.session_id is None
+        finally:
+            await reopened.close()
+    finally:
+        wire.release.set()
+        await pending
+        await service.shutdown()
+        await db.close()

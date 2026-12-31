@@ -1487,6 +1487,7 @@ class RoasterControlAdapter:
         self._run_identity_contradicted = False
         self._run_identity_reason: str | None = None
         self._run_identity_history: dict[str, int] = {}
+        self._run_identity_pending = 0
         self._client = client
         self._clock = clock
         self._fixed_zero_transport: MCPServerProcess | None = None
@@ -1561,7 +1562,11 @@ class RoasterControlAdapter:
     def run_start_identity(self) -> RunStartIdentity:
         """Return a redacted claim only for an enabled, intact offline tracker."""
         claim = self._run_identity_claim
-        if not self._track_run_identity or self._run_identity_reason is not None:
+        if (
+            not self._track_run_identity
+            or self._run_identity_reason is not None
+            or self._run_identity_pending
+        ):
             claim = None
         return RunStartIdentity(self._run_identity_epoch, claim)
 
@@ -1980,6 +1985,8 @@ class RoasterControlAdapter:
         # dev% / mcp_phase persisted for the new run's first tick. Reset on start.
         try:
             run_epoch = self._run_identity_epoch
+            if self._track_run_identity:
+                self._run_identity_pending += 1
         except Exception:
             run_epoch = None
             self._invalidate_run_identity()
@@ -2014,6 +2021,8 @@ class RoasterControlAdapter:
         try:
             if run_epoch is not None:
                 self._record_run_start(run_epoch, result.session.session_id)
+                if self._track_run_identity:
+                    self._run_identity_pending -= 1
         except Exception:
             self._invalidate_run_identity()
 
