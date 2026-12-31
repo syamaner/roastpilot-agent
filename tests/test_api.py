@@ -71,7 +71,6 @@ from roastpilot_agent.bean_sourcing import (
     BeanSourcingDiagnostics,
 )
 from roastpilot_agent.catalogue_recommendations import CATALOGUE_EXTRACTION_PROMPT_VERSION
-from roastpilot_agent.cloud_sync.intent import ConsentSnapshot
 from roastpilot_agent.config import (
     AmbientFanDoctrine,
     AppConfig,
@@ -14077,7 +14076,7 @@ async def test_slow_draft_bean_from_url_does_not_block_start_roast(
         agent_phase: RoastPhase,
         started_at_utc: str | None = None,
         test_run: bool | None = None,
-        enrolment: ConsentSnapshot | None = None,
+        enrol: bool = False,
     ) -> None:
         assert cleanup_finished.is_set(), "draft cancellation must drain before persistence"
         await original_create_run(
@@ -14087,7 +14086,7 @@ async def test_slow_draft_bean_from_url_does_not_block_start_roast(
             agent_phase=agent_phase,
             started_at_utc=started_at_utc,
             test_run=test_run,
-            enrolment=enrolment,
+            enrol=enrol,
         )
 
     monkeypatch.setattr("roastpilot_agent.api.draft_bean_profile_from_url", slow_draft)

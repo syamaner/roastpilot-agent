@@ -35,7 +35,7 @@ from roastpilot_agent.ambient_evidence import (
 )
 from roastpilot_agent.cloud_sync.application import SavedRunFacts
 from roastpilot_agent.cloud_sync.eligibility import EvidenceGap
-from roastpilot_agent.cloud_sync.intent import ABSENT, Absent, ConsentSnapshot
+from roastpilot_agent.cloud_sync.intent import ABSENT, Absent
 from roastpilot_agent.config import AppConfig, ControllerConfig, SafetyLimits
 from roastpilot_agent.fc_prediction import FcPredictionSnapshot
 from roastpilot_agent.human_persistence import (
@@ -802,6 +802,25 @@ END;
 """
 
 
+SCHEMA_V27_LEARNING_DEFAULT = """
+CREATE TABLE cloud_learning_default (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  contributes_to_learning INTEGER NOT NULL
+    CHECK (contributes_to_learning IN (0, 1))
+);
+INSERT INTO cloud_learning_default (id, contributes_to_learning) VALUES (1, 1);
+ALTER TABLE roast_runs ADD COLUMN learning_default_at_start INTEGER
+  CHECK (learning_default_at_start IN (0, 1));
+CREATE TRIGGER roast_runs_learning_default_immutable
+BEFORE UPDATE ON roast_runs
+FOR EACH ROW
+WHEN NEW.learning_default_at_start IS NOT OLD.learning_default_at_start
+BEGIN
+  SELECT RAISE(ABORT, 'roast_runs.learning_default_at_start is immutable after insert');
+END;
+"""
+
+
 #: Ordered migration scripts; index+1 is the resulting PRAGMA user_version.
 #: Append-only — never edit a shipped migration (plan §8: schema migration
 #: is test-covered).
@@ -832,6 +851,7 @@ MIGRATIONS: tuple[str, ...] = (
     SCHEMA_V24_FAULTED_RUN_EXPORTS,
     SCHEMA_V25_TEST_RUN_MARKER,
     SCHEMA_V26_CLOUD_ENROLMENT,
+    SCHEMA_V27_LEARNING_DEFAULT,
 )
 
 
@@ -3464,14 +3484,14 @@ class RoastStore:
         config: AppConfig,
         agent_phase: RoastPhase,
         test_run: bool | None = None,
-        enrolment: ConsentSnapshot | None = None,
+        enrol: bool = False,
         started_at_utc: str | None = None,
     ) -> None:
         """Insert the roast_runs row (the FK parent for everything else).
 
         The profile and config are frozen as JSON at run start (plan §5).
         """
-        if enrolment is not None and type(enrolment) is not ConsentSnapshot:
+        if type(enrol) is not bool:
             raise TypeError("invalid enrolment")
         if test_run is not None and type(test_run) is not bool:
             raise TypeError("test_run must be bool or None")
@@ -3486,8 +3506,12 @@ class RoastStore:
         await self.connection.execute(
             "INSERT INTO roast_runs (id, agent_phase, profile_json, config_json,"
             " started_at_utc, created_at_utc, updated_at_utc, test_run,"
-            " cloud_enrolled, learning_consent)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " cloud_enrolled, learning_consent, learning_default_at_start)"
+            " SELECT ?, ?, ?, ?, ?, ?, ?, ?,"
+            " CASE WHEN ? AND d.v IS NOT NULL THEN 1 END,"
+            " CASE WHEN ? THEN d.v END, d.v"
+            " FROM (SELECT (SELECT contributes_to_learning FROM cloud_learning_default"
+            " WHERE id = 1 AND contributes_to_learning IN (0, 1)) AS v) AS d",
             _private_parameters(
                 run_id,
                 agent_phase.value,
@@ -3497,8 +3521,8 @@ class RoastStore:
                 now,
                 now,
                 None if test_run is None else int(test_run),
-                None if enrolment is None else 1,
-                None if enrolment is None else int(enrolment.contributes_to_learning),
+                int(enrol),
+                int(enrol),
             ),
         )
         await self._commit_connection(self.connection)
@@ -4372,11 +4396,18 @@ class RoastStore:
         """Finalize a run; from this point the immutability triggers guard
         everything except the operator/cloud fields."""
         now = _utc_now()  # one instant: completed_at == updated_at at completion
+        session_assignment = (
+            " mcp_session_id = COALESCE(mcp_session_id, ?)"
+            if mcp_session_id is None
+            else " mcp_session_id = COALESCE(mcp_session_id,"
+            " CASE WHEN cloud_enrolled IS NULL AND learning_default_at_start IS NULL"
+            " THEN NULL ELSE ? END)"
+        )
         cursor = await self.connection.execute(
             "UPDATE roast_runs SET completed_at_utc = ?, outcome = ?, agent_phase = ?,"
             " fault_reason = ?, log_dir = ?, export_manifest_json = ?, updated_at_utc = ?,"
-            " mcp_session_id = COALESCE(mcp_session_id, ?)"
-            " WHERE id = ?",
+            + session_assignment
+            + " WHERE id = ?",
             _private_parameters(
                 now,
                 outcome,

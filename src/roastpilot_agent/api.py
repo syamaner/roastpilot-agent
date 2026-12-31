@@ -65,7 +65,6 @@ from roastpilot_agent.catalogue_recommendations import (
     CatalogueRankingContext,
     recommend_from_catalogue,
 )
-from roastpilot_agent.cloud_sync.intent import ConsentSnapshot
 from roastpilot_agent.config import AdvisorConfig, AppConfig, ControllerConfig, MCPDeviceConfig
 from roastpilot_agent.config_store import (
     AppConfigEdit,
@@ -3306,14 +3305,13 @@ class RoastService:
         clock: Callable[[], float] = time.monotonic,
         authority: ControlAuthority = ControlAuthority.AUTOMATIC,
         _mock_human_start: bool = False,
-        _start_enrolment: ConsentSnapshot | None = None,
+        _enrol_new_runs: bool = False,
     ) -> None:
-        if _start_enrolment is not None:
-            if type(_start_enrolment) is not ConsentSnapshot:
-                raise TypeError("invalid enrolment")
-            if live_serve_mode or recording_replay_mode or _mock_human_start:
-                raise ValueError("enrolment unavailable in this mode")
-        self._start_enrolment = _start_enrolment
+        if type(_enrol_new_runs) is not bool:
+            raise TypeError("invalid enrolment")
+        if _enrol_new_runs and (live_serve_mode or recording_replay_mode or _mock_human_start):
+            raise ValueError("enrolment unavailable in this mode")
+        self._enrol_new_runs = _enrol_new_runs
         if _mock_human_start:
             if (
                 roaster is not None
@@ -7328,7 +7326,7 @@ class RoastService:
                     config=self._config,
                     agent_phase=RoastPhase.STARTING,
                     test_run=test_run,
-                    enrolment=self._start_enrolment,
+                    enrol=self._enrol_new_runs,
                 )
             except BaseException:
                 self._unpublished_start_run_id = None
@@ -7525,7 +7523,7 @@ class RoastService:
             run_id,
             profile,
             start_write_permitted=start_write_permitted,
-            _fresh_enrolment=self._start_enrolment,
+            _fresh_enrolled=self._enrol_new_runs,
         )
         if runner is None:  # pragma: no cover — guarded by the caller
             return
@@ -7665,7 +7663,7 @@ class RoastService:
         configured_doctrine_enabled: bool | None = None,
         start_write_permitted: Callable[[], bool] | None = None,
         recovered_history_mutation_lock: asyncio.Lock | None = None,
-        _fresh_enrolment: ConsentSnapshot | None = None,
+        _fresh_enrolled: bool = False,
     ) -> "RoastRunner | None":
         """Construct a controller + runner bound to ``run_id`` (shared by the
         fresh-start and restart-recovery paths). ``None`` in API-only mode.
@@ -7698,7 +7696,7 @@ class RoastService:
             roaster.reset_session_identity_for_new_run()
         identity_epoch = None
         identity_source: Callable[[], RunStartIdentity] | None = None
-        if _fresh_enrolment is not None and isinstance(roaster, RoasterControlAdapter):
+        if _fresh_enrolled and isinstance(roaster, RoasterControlAdapter):
             try:
                 identity_epoch = roaster.run_start_identity.epoch
 

@@ -89,13 +89,14 @@ async def start(
     marker: bool = False,
 ) -> tuple[RoastService, RoasterControlAdapter, Wire, str]:
     """Start through the real API and real adapter over a fake wire."""
+    await set_default(store, consent)
     wire = Wire()
     roaster = adapter(wire, tracked=tracked)
     service = RoastService(
         store,
         roaster=roaster,
         run_loop=False,
-        _start_enrolment=ConsentSnapshot(consent) if enrolled else None,
+        _enrol_new_runs=enrolled,
     )
     async with AsyncClient(
         transport=ASGITransport(app=create_app(service)), base_url="http://test"
@@ -115,13 +116,26 @@ async def finish(service: RoastService) -> None:
     assert await service.runner._handle_completion()
 
 
-async def insert(store: RoastStore, run_id: str = "run", enrolment: Any = None) -> None:
+async def set_default(store: RoastStore, consent: bool) -> None:
+    """Change only the appliance default using test-owned SQL."""
+    await store.connection.execute(
+        "UPDATE cloud_learning_default SET contributes_to_learning=? WHERE id=1", (int(consent),)
+    )
+    await store.connection.commit()
+
+
+async def insert(
+    store: RoastStore, run_id: str = "run", enrol: Any = False, consent: bool = True
+) -> None:
+    """Insert synthetic data, setting consent before an enrolled Start."""
+    if enrol is True:
+        await set_default(store, consent)
     await store.create_run(
         run_id=run_id,
         profile=_profile(),
         config=AppConfig(),
         agent_phase=RoastPhase.STARTING,
-        enrolment=enrolment,
+        enrol=enrol,
     )
 
 
@@ -151,9 +165,9 @@ async def test_v26_upgrade_keeps_history_null(
     new = RoastStore(path)
     try:
         await new.initialize()
-        assert await new.schema_version() == 26
+        assert await new.schema_version() == 27
         after = await new.connection.execute_fetchall("SELECT * FROM roast_runs ORDER BY id")
-        assert [tuple(r) for r in after] == [tuple(r) + (None, None) for r in before]
+        assert [tuple(r) for r in after] == [tuple(r) + (None, None, None) for r in before]
     finally:
         await new.close()
 
@@ -177,16 +191,16 @@ async def test_v26_pair_and_domain_checks(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("enrolment", [None, ConsentSnapshot(False), ConsentSnapshot(True)])
+@pytest.mark.parametrize("enrol,consent", [(False, True), (True, False), (True, True)])
 @pytest.mark.parametrize("completed", [False, True])
 @pytest.mark.parametrize("column", ["cloud_enrolled", "learning_consent"])
 async def test_v26_enrolment_immutable(
-    store: RoastStore, enrolment: ConsentSnapshot | None, completed: bool, column: str
+    store: RoastStore, enrol: bool, consent: bool, completed: bool, column: str
 ) -> None:
-    await insert(store, enrolment=enrolment)
+    await insert(store, enrol=enrol, consent=consent)
     if completed:
         await store.complete_run(run_id="run", outcome="completed", agent_phase=RoastPhase.COMPLETE)
-    target = 1 if enrolment is None else None
+    target = None if enrol else 1
     with pytest.raises(aiosqlite.IntegrityError, match="immutable"):
         await store.connection.execute(
             f"UPDATE roast_runs SET {column}=? WHERE id='run'", (target,)
@@ -195,10 +209,10 @@ async def test_v26_enrolment_immutable(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("value", [True, 1, object()])
+@pytest.mark.parametrize("value", [None, 0, 1, ConsentSnapshot(True), object()])
 async def test_create_run_enrolment_exact_type(store: RoastStore, value: Any) -> None:
     with pytest.raises(TypeError, match="invalid enrolment"):
-        await insert(store, enrolment=value)
+        await insert(store, enrol=value)
     assert await fetch_one(store, "SELECT COUNT(*) FROM roast_runs") == (0,)
 
 
@@ -207,7 +221,8 @@ async def test_create_run_enrolment_exact_type(store: RoastStore, value: Any) ->
 async def test_start_copies_consent(store: RoastStore, consent: bool) -> None:
     service, _, _, run_id = await start(store, consent=consent)
     await finish(service)
-    other = RoastService(store, _start_enrolment=ConsentSnapshot(not consent))
+    await set_default(store, not consent)
+    other = RoastService(store, _enrol_new_runs=True)
     assert await fetch_one(
         store, "SELECT cloud_enrolled, learning_consent FROM roast_runs WHERE id=?", (run_id,)
     ) == (1, int(consent))
@@ -219,14 +234,12 @@ async def test_start_copies_consent(store: RoastStore, consent: bool) -> None:
 def test_enrolment_rejects_forbidden_modes(mode: str, tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="enrolment unavailable"):
         options: Any = {mode: True}
-        RoastService(
-            RoastStore(tmp_path / "unused"), _start_enrolment=ConsentSnapshot(True), **options
-        )
+        RoastService(RoastStore(tmp_path / "unused"), _enrol_new_runs=True, **options)
 
 
 def test_service_enrolment_exact_type(tmp_path: Path) -> None:
     with pytest.raises(TypeError, match="invalid enrolment"):
-        RoastService(RoastStore(tmp_path / "unused"), _start_enrolment=True)  # type: ignore[arg-type]
+        RoastService(RoastStore(tmp_path / "unused"), _enrol_new_runs=ConsentSnapshot(True))  # type: ignore[arg-type]
 
 
 @pytest.mark.asyncio
@@ -481,9 +494,7 @@ async def test_session_reuse_never_proves_identity(
         store, "SELECT cloud_enrolled, mcp_session_id FROM roast_runs WHERE id=?", (detail.id,)
     ) == (None, None)
     await previous.shutdown()
-    successor = RoastService(
-        store, roaster=roaster, run_loop=False, _start_enrolment=ConsentSnapshot(True)
-    )
+    successor = RoastService(store, roaster=roaster, run_loop=False, _enrol_new_runs=True)
     new = await successor.start_roast(_profile())
     await finish(successor)
     assert await fetch_one(
@@ -541,9 +552,7 @@ async def test_new_bookkeeping_failure_preserves_local_start(
         raise RuntimeError("private-error")
 
     monkeypatch.setattr(roaster, site, fail)
-    service = RoastService(
-        store, roaster=roaster, run_loop=False, _start_enrolment=ConsentSnapshot(True)
-    )
+    service = RoastService(store, roaster=roaster, run_loop=False, _enrol_new_runs=True)
     await service.start_roast(_profile())
     assert service.runner is not None
     assert service.runner._controller.phase is RoastPhase.PREHEATING
@@ -567,9 +576,7 @@ async def test_runner_epoch_lookup_failure_is_local_only(
         raise RuntimeError("private-error")
 
     monkeypatch.setattr(RoasterControlAdapter, "run_start_identity", property(fail))
-    service = RoastService(
-        store, roaster=roaster, run_loop=False, _start_enrolment=ConsentSnapshot(True)
-    )
+    service = RoastService(store, roaster=roaster, run_loop=False, _enrol_new_runs=True)
     await service.start_roast(_profile())
     await finish(service)
     assert await fetch_one(store, "SELECT mcp_session_id, outcome FROM roast_runs") == (
@@ -584,9 +591,7 @@ async def test_recovery_builder_has_no_binding_context(store: RoastStore) -> Non
     previous, roaster, _, run_id = await start(store)
     await previous.shutdown()
     # New service with enrolment configured, but recovery cannot establish fresh Start proof.
-    recovered = RoastService(
-        store, roaster=roaster, run_loop=False, _start_enrolment=ConsentSnapshot(True)
-    )
+    recovered = RoastService(store, roaster=roaster, run_loop=False, _enrol_new_runs=True)
     before = roaster.run_started_session_id
     await recovered.recover_on_start()
     assert recovered.active_run_id == run_id and recovered.runner is not None
@@ -622,7 +627,7 @@ async def test_enrolled_prebound_insert_rejected(store: RoastStore) -> None:
 async def test_enrolled_assignment_requires_normal_completion(
     store: RoastStore, assignment: str
 ) -> None:
-    await insert(store, enrolment=ConsentSnapshot(True))
+    await insert(store, enrol=True)
     with pytest.raises(aiosqlite.IntegrityError, match="normal completion"):
         if assignment == "premature":
             await store.connection.execute(
@@ -788,7 +793,7 @@ async def test_bookkeeping_failure_matches_unenrolled_baseline(
             advisor=advisor,
             clock=clock,
             run_loop=False,
-            _start_enrolment=ConsentSnapshot(True) if enrolled else None,
+            _enrol_new_runs=enrolled,
         )
         try:
             detail = await service.start_roast(_profile())
@@ -1049,7 +1054,7 @@ async def test_reset_does_not_forget_same_epoch_contradiction_history() -> None:
 
 @pytest.mark.asyncio
 async def test_completed_unbound_enrolled_run_rejects_late_assignment(store: RoastStore) -> None:
-    await insert(store, enrolment=ConsentSnapshot(True))
+    await insert(store, enrol=True)
     await store.complete_run(run_id="run", outcome="completed", agent_phase=RoastPhase.COMPLETE)
     with pytest.raises(aiosqlite.IntegrityError, match="normal completion"):
         await store.complete_run(
@@ -1127,9 +1132,8 @@ async def test_second_real_run_copies_changed_consent(store: RoastStore) -> None
     await finish(first)
     await first.shutdown()
     wire.session = "second-session"
-    second = RoastService(
-        store, roaster=control, run_loop=False, _start_enrolment=ConsentSnapshot(False)
-    )
+    await set_default(store, False)
+    second = RoastService(store, roaster=control, run_loop=False, _enrol_new_runs=True)
     detail = await second.start_roast(_profile())
     await finish(second)
     assert await fetch_one(
