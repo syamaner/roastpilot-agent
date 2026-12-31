@@ -30,6 +30,8 @@ from pydantic import (
 )
 from pydantic.json_schema import SkipJsonSchema
 
+from roastpilot_agent.cloud_sync.intent import ABSENT, Absent
+
 
 class RoastPhase(Enum):
     """Agent phases — the operator-facing truth (component plan §3).
@@ -2086,6 +2088,10 @@ class OperatorRatingRequest(BaseModel):
 
     stars: Literal[1, 2, 3, 4, 5]
     notes: str | None = None
+
+    def notes_edit(self) -> str | None | Absent:
+        """Distinguish omitted notes from an explicit clear without schema changes."""
+        return self.notes if "notes" in self.model_fields_set else ABSENT
 
 
 class RoastedWeightRequest(BaseModel):

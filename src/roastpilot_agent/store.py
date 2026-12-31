@@ -33,6 +33,9 @@ from roastpilot_agent.ambient_evidence import (
     AmbientDoctrineEvidence,
     derive_ambient_doctrine_evidence,
 )
+from roastpilot_agent.cloud_sync.application import SavedRunFacts
+from roastpilot_agent.cloud_sync.eligibility import EvidenceGap
+from roastpilot_agent.cloud_sync.intent import ABSENT, Absent, ConsentSnapshot
 from roastpilot_agent.config import AppConfig, ControllerConfig, SafetyLimits
 from roastpilot_agent.fc_prediction import FcPredictionSnapshot
 from roastpilot_agent.human_persistence import (
@@ -108,6 +111,18 @@ from roastpilot_agent.roast_termination import (
 from roastpilot_agent.safety import SafetyEvaluation, SafetyVerdict, enabled_operator_actions
 
 _log = logging.getLogger(__name__)
+
+
+class _PrivateParameters(tuple[object, ...]):
+    """Preserve positional SQLite values while redacting driver diagnostics."""
+
+    def __repr__(self) -> str:
+        return "_PrivateParameters(<redacted>)"
+
+
+def _private_parameters(*values: object) -> _PrivateParameters:
+    return _PrivateParameters(values)
+
 
 SCHEMA_V1 = """
 CREATE TABLE roast_runs (
@@ -751,6 +766,42 @@ END;
 """
 
 
+SCHEMA_V26_CLOUD_ENROLMENT = """
+ALTER TABLE roast_runs ADD COLUMN cloud_enrolled INTEGER CHECK (cloud_enrolled = 1);
+ALTER TABLE roast_runs ADD COLUMN learning_consent INTEGER
+  CHECK (learning_consent IN (0, 1))
+  CHECK ((learning_consent IS NULL) = (cloud_enrolled IS NULL));
+CREATE TRIGGER roast_runs_cloud_enrolment_immutable
+BEFORE UPDATE ON roast_runs
+FOR EACH ROW
+WHEN NEW.cloud_enrolled IS NOT OLD.cloud_enrolled
+  OR NEW.learning_consent IS NOT OLD.learning_consent
+BEGIN
+  SELECT RAISE(ABORT, 'roast_runs cloud enrolment is immutable after insert');
+END;
+CREATE TRIGGER roast_runs_enrolled_insert_unbound
+BEFORE INSERT ON roast_runs
+FOR EACH ROW
+WHEN NEW.cloud_enrolled IS 1 AND NEW.mcp_session_id IS NOT NULL
+BEGIN
+  SELECT RAISE(ABORT, 'enrolled roast_runs must be inserted unbound');
+END;
+CREATE TRIGGER roast_runs_enrolled_bind_at_completion
+BEFORE UPDATE ON roast_runs
+FOR EACH ROW
+WHEN NEW.cloud_enrolled IS 1
+  AND NEW.mcp_session_id IS NOT OLD.mcp_session_id
+  AND NOT (OLD.mcp_session_id IS NULL
+    AND OLD.completed_at_utc IS NULL
+    AND NEW.completed_at_utc IS NOT NULL
+    AND NEW.outcome IS 'completed'
+    AND NEW.agent_phase IS 'complete')
+BEGIN
+  SELECT RAISE(ABORT, 'enrolled session binds only at normal completion');
+END;
+"""
+
+
 #: Ordered migration scripts; index+1 is the resulting PRAGMA user_version.
 #: Append-only — never edit a shipped migration (plan §8: schema migration
 #: is test-covered).
@@ -780,6 +831,7 @@ MIGRATIONS: tuple[str, ...] = (
     SCHEMA_V23_FC_ANCHOR_TRACE,
     SCHEMA_V24_FAULTED_RUN_EXPORTS,
     SCHEMA_V25_TEST_RUN_MARKER,
+    SCHEMA_V26_CLOUD_ENROLMENT,
 )
 
 
@@ -3412,12 +3464,15 @@ class RoastStore:
         config: AppConfig,
         agent_phase: RoastPhase,
         test_run: bool | None = None,
+        enrolment: ConsentSnapshot | None = None,
         started_at_utc: str | None = None,
     ) -> None:
         """Insert the roast_runs row (the FK parent for everything else).
 
         The profile and config are frozen as JSON at run start (plan §5).
         """
+        if enrolment is not None and type(enrolment) is not ConsentSnapshot:
+            raise TypeError("invalid enrolment")
         if test_run is not None and type(test_run) is not bool:
             raise TypeError("test_run must be bool or None")
         now = started_at_utc or _utc_now()
@@ -3430,9 +3485,10 @@ class RoastStore:
         )
         await self.connection.execute(
             "INSERT INTO roast_runs (id, agent_phase, profile_json, config_json,"
-            " started_at_utc, created_at_utc, updated_at_utc, test_run)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (
+            " started_at_utc, created_at_utc, updated_at_utc, test_run,"
+            " cloud_enrolled, learning_consent)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            _private_parameters(
                 run_id,
                 agent_phase.value,
                 profile.model_dump_json(),
@@ -3441,9 +3497,42 @@ class RoastStore:
                 now,
                 now,
                 None if test_run is None else int(test_run),
+                None if enrolment is None else 1,
+                None if enrolment is None else int(enrolment.contributes_to_learning),
             ),
         )
         await self._commit_connection(self.connection)
+
+    @_bounded(_StorageAccess.READ)
+    async def read_export_facts(self, run_id: str) -> SavedRunFacts | None:
+        """Read private saved export facts without interpreting logs or provenance."""
+        cursor = await self.connection.execute(
+            "SELECT r.id, r.completed_at_utc, r.outcome, r.agent_phase, r.test_run,"
+            " r.cloud_enrolled, r.learning_consent, r.mcp_session_id, r.profile_json,"
+            " EXISTS(SELECT 1 FROM roast_runs other WHERE other.id != r.id"
+            " AND other.mcp_session_id = r.mcp_session_id) AS shared_session"
+            " FROM roast_runs r WHERE r.id = ?",
+            _private_parameters(run_id),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        try:
+            profile = RoastProfile.model_validate_json(row["profile_json"])
+        except (ValueError, TypeError):
+            profile = EvidenceGap.INVALID
+        return SavedRunFacts(
+            run_id=row["id"],
+            completed=row["completed_at_utc"] is not None,
+            outcome=row["outcome"],
+            phase=row["agent_phase"],
+            marker=row["test_run"],
+            cloud_enrolled=row["cloud_enrolled"],
+            learning_consent=row["learning_consent"],
+            session=row["mcp_session_id"],
+            shared_session=bool(row["shared_session"]),
+            profile=profile,
+        )
 
     @_bounded(_StorageAccess.READ)
     async def count_completed_runs_for_origin(self, origin_slug: str) -> int:
@@ -4278,15 +4367,17 @@ class RoastStore:
         fault_reason: str | None = None,
         log_dir: str | None = None,
         export_manifest: object = None,
+        mcp_session_id: str | None = None,
     ) -> None:
         """Finalize a run; from this point the immutability triggers guard
         everything except the operator/cloud fields."""
         now = _utc_now()  # one instant: completed_at == updated_at at completion
         cursor = await self.connection.execute(
             "UPDATE roast_runs SET completed_at_utc = ?, outcome = ?, agent_phase = ?,"
-            " fault_reason = ?, log_dir = ?, export_manifest_json = ?, updated_at_utc = ?"
+            " fault_reason = ?, log_dir = ?, export_manifest_json = ?, updated_at_utc = ?,"
+            " mcp_session_id = COALESCE(mcp_session_id, ?)"
             " WHERE id = ?",
-            (
+            _private_parameters(
                 now,
                 outcome,
                 agent_phase.value,
@@ -4294,6 +4385,7 @@ class RoastStore:
                 log_dir,
                 None if export_manifest is None else json.dumps(export_manifest, sort_keys=True),
                 now,
+                mcp_session_id,
                 run_id,
             ),
         )
@@ -4506,16 +4598,19 @@ class RoastStore:
 
     @_bounded(_StorageAccess.SHARED_WRITE)
     async def set_operator_rating(
-        self, run_id: str, *, rating: Literal[1, 2, 3, 4, 5], notes: str | None = None
+        self, run_id: str, *, rating: Literal[1, 2, 3, 4, 5], notes: str | None | Absent = ABSENT
     ) -> None:
         """Operator self-rating — one of the explicit immutability
         exceptions on completed runs (plan §5). Completed runs only: the
         store enforces the contract so E7 never has to (an in-progress
         run cannot be silently stamped with a rating)."""
         cursor = await self.connection.execute(
-            "UPDATE roast_runs SET operator_rating = ?, operator_notes = ?,"
+            "UPDATE roast_runs SET operator_rating = ?,"
+            " operator_notes = CASE WHEN ? THEN operator_notes ELSE ? END,"
             " updated_at_utc = ? WHERE id = ? AND completed_at_utc IS NOT NULL",
-            (rating, notes, _utc_now(), run_id),
+            _private_parameters(
+                rating, notes is ABSENT, None if notes is ABSENT else notes, _utc_now(), run_id
+            ),
         )
         await self._commit_connection(self.connection)
         if cursor.rowcount == 0:

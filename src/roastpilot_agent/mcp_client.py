@@ -48,7 +48,7 @@ import sys
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal, Protocol, TypeVar, cast, runtime_checkable
@@ -1391,6 +1391,23 @@ def _warn_non_finite_telemetry_field(field_name: str) -> None:
 
 
 @dataclass(frozen=True)
+class RunStartIdentity:
+    """Private offline claim from Start, distinct from control identity."""
+
+    epoch: int
+    session_id: str | None = field(repr=False)
+
+    def __post_init__(self) -> None:
+        if type(self.epoch) is not int or self.epoch < 0:
+            raise TypeError("invalid run identity epoch")
+        if self.session_id is not None and type(self.session_id) is not str:
+            raise TypeError("invalid run identity")
+
+
+_RUN_IDENTITY_CAPACITY = 4096
+
+
+@dataclass(frozen=True)
 class _IdentitySnapshot:
     generation: int
     started_session_id: str | None
@@ -1460,7 +1477,17 @@ class RoasterControlAdapter:
         client: RoasterMCPClient,
         *,
         clock: Callable[[], float] = time.monotonic,
+        _track_run_identity: bool = False,
     ) -> None:
+        if type(_track_run_identity) is not bool:
+            raise TypeError("invalid identity tracking choice")
+        self._track_run_identity = _track_run_identity
+        self._run_identity_epoch = 0
+        self._run_identity_claim: str | None = None
+        self._run_identity_contradicted = False
+        self._run_identity_reason: str | None = None
+        self._run_identity_history: dict[str, int] = {}
+        self._run_identity_pending = 0
         self._client = client
         self._clock = clock
         self._fixed_zero_transport: MCPServerProcess | None = None
@@ -1516,6 +1543,65 @@ class RoasterControlAdapter:
         Clearing synchronously prevents an e-stop in that interval from
         attaching a prior run's cached session to the new run.
         """
+        self._reset_session_cache()
+        try:
+            self._advance_run_identity()
+        except Exception:
+            self._invalidate_run_identity()
+
+    def _advance_run_identity(self) -> None:
+        self._run_identity_epoch += 1
+        self._run_identity_claim = None
+        self._run_identity_contradicted = False
+
+    def _invalidate_run_identity(self) -> None:
+        self._run_identity_reason = "invalid identity history"
+        self._run_identity_claim = None
+
+    @property
+    def run_start_identity(self) -> RunStartIdentity:
+        """Return a redacted claim only for an enabled, intact offline tracker."""
+        claim = self._run_identity_claim
+        if (
+            not self._track_run_identity
+            or self._run_identity_reason is not None
+            or self._run_identity_pending
+        ):
+            claim = None
+        return RunStartIdentity(self._run_identity_epoch, claim)
+
+    def _record_run_start(self, epoch: int, session_id: str) -> None:
+        if not self._track_run_identity or self._run_identity_reason is not None:
+            return
+        if (
+            type(session_id) is not str
+            or not 1 <= len(session_id) <= 128
+            or session_id != session_id.strip()
+            or "\x00" in session_id
+        ):
+            self._invalidate_run_identity()
+            return
+        session_id.encode("utf-8")
+        previous = self._run_identity_history.get(session_id)
+        if previous is None:
+            if len(self._run_identity_history) >= _RUN_IDENTITY_CAPACITY:
+                self._invalidate_run_identity()
+                return
+            self._run_identity_history[session_id] = epoch
+        elif previous != epoch:
+            if self._run_identity_claim == session_id or epoch == self._run_identity_epoch:
+                self._run_identity_contradicted = True
+                self._run_identity_claim = None
+            return
+        if epoch != self._run_identity_epoch or self._run_identity_contradicted:
+            return
+        if self._run_identity_claim not in (None, session_id):
+            self._run_identity_contradicted = True
+            self._run_identity_claim = None
+        else:
+            self._run_identity_claim = session_id
+
+    def _reset_session_cache(self) -> None:
         self._timing_evidence_pin = None
         self._identity_generation += 1
         self._last_state = None
@@ -1541,7 +1627,7 @@ class RoasterControlAdapter:
         transport = self._fixed_zero_transport
         if transport is None or transport._human_start_state is not StartAttemptState.UNATTEMPTED:  # pyright: ignore[reportPrivateUsage]
             return False
-        self.reset_session_identity_for_new_run()
+        self._reset_session_cache()
         return (
             self._started_session_id is None
             and self._started_child_epoch is None
@@ -1897,7 +1983,14 @@ class RoasterControlAdapter:
         # would otherwise expose the prior session's state — e.g. a stale mic
         # icon on a back-to-back roast (#200/Codex), or a stale raw_state_json /
         # dev% / mcp_phase persisted for the new run's first tick. Reset on start.
-        self.reset_session_identity_for_new_run()
+        try:
+            run_epoch = self._run_identity_epoch
+            if self._track_run_identity:
+                self._run_identity_pending += 1
+        except Exception:
+            run_epoch = None
+            self._invalidate_run_identity()
+        self._reset_session_cache()
         # #732: the ambient tracker is age-tracking state exactly like the two
         # above and must reset with them. The MCP's stop path deliberately
         # PRESERVES the last ambient reading and its stamp, and a stop/start
@@ -1925,6 +2018,13 @@ class RoasterControlAdapter:
         result = await self._client.start_roast_session()
         self._started_session_id = result.session.session_id
         self._started_child_epoch = child_epoch
+        try:
+            if run_epoch is not None:
+                self._record_run_start(run_epoch, result.session.session_id)
+                if self._track_run_identity:
+                    self._run_identity_pending -= 1
+        except Exception:
+            self._invalidate_run_identity()
 
     @property
     def last_containment_result(self) -> ContainmentResult | None:
