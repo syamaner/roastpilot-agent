@@ -748,3 +748,81 @@ def test_metadata_invalid_profile_and_draft_constructor() -> None:
     assert curate_metadata(None) == MetadataBlocked(("profile",))  # type: ignore[arg-type]
     with pytest.raises(ExportEvidenceError, match="draft"):
         CreateDraft(None, summary())  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ready", [True, False])
+async def test_private_sql_parameters_redact_real_driver_debug(
+    store: RoastStore, caplog: pytest.LogCaptureFixture, ready: bool
+) -> None:
+    import logging
+
+    from roastpilot_agent.api import RoastService
+    from roastpilot_agent.cloud_sync.intent import ConsentSnapshot
+    from roastpilot_agent.models import OperatorRatingRequest
+    from tests.test_cloud_sync_enrolment import Wire, adapter, export_result
+
+    session = "sql-private-session-sentinel"
+    note = "sql-private-note-sentinel"
+    wire = Wire()
+    wire.session = session
+    control = adapter(wire)
+    service = RoastService(
+        store, roaster=control, run_loop=False, _start_enrolment=ConsentSnapshot(True)
+    )
+
+    class Exporter:
+        async def export_roast_log(self) -> Any:
+            return export_result(session, ready)
+
+    with caplog.at_level(logging.DEBUG, logger="aiosqlite"):
+        detail = await service.start_roast(_profile(), test_run=False)
+        assert service.runner is not None
+        service.runner._exporter = Exporter()
+        await finish(service)
+        await service.rate(detail.id, OperatorRatingRequest(stars=4, notes=note))
+        saved = await store.read_export_facts(detail.id)
+        assert saved is not None and saved.session == session
+        assert saved.cloud_enrolled == saved.learning_consent == 1
+    driver = [r for r in caplog.records if r.name == "aiosqlite"]
+    assert driver and any("executing" in r.getMessage() for r in driver)
+    private_operations = [r.getMessage() for r in driver if "_PrivateParameters" in r.getMessage()]
+    assert any("INSERT INTO roast_runs" in m for m in private_operations)
+    assert any("COALESCE(mcp_session_id" in m for m in private_operations)
+    assert any("operator_notes = CASE" in m for m in private_operations)
+    assert any("SELECT r.id" in m for m in private_operations)
+    assert all("_PrivateParameters(<redacted>)" in m for m in private_operations)
+    assert session not in caplog.text and note not in caplog.text
+    app_records = [r.getMessage() for r in caplog.records if r.name.startswith("roastpilot_agent")]
+    assert all(session not in m and note not in m for m in app_records)
+    # Verify persisted values outside capture; tests never weaken or disable the driver logger.
+    assert await fetch_one(
+        store,
+        "SELECT mcp_session_id, cloud_enrolled, learning_consent,"
+        " operator_rating, operator_notes FROM roast_runs",
+    ) == (session, 1, 1, 4, note)
+    await service.shutdown()
+
+
+def test_private_parameter_sequence_preserves_values_with_redacted_repr() -> None:
+    from roastpilot_agent.store import _private_parameters
+
+    values = ("private-session", "private-note", 1, 0, None)
+    parameters = _private_parameters(*values)
+    assert tuple(parameters) == values
+    assert repr(parameters) == str(parameters) == "_PrivateParameters(<redacted>)"
+    assert "private-session" not in repr(parameters)
+    assert "private-note" not in repr(parameters)
+
+
+@pytest.mark.asyncio
+async def test_ready_result_reprs_do_not_reveal_nested_sources() -> None:
+    service, _ = preparation()
+    created = await service.prepare_create(RUN)
+    curve = await service.prepare_curve(RUN)
+    assert isinstance(created, CreateReady)
+    assert isinstance(curve, CurvePrepared) and isinstance(curve.projection, TelemetryReady)
+    assert created.draft.summary.source.session_key == SOURCE.session_key
+    assert curve.projection.source.session_key == SOURCE.session_key
+    assert SOURCE.session_key not in repr(created)
+    assert SOURCE.session_key not in repr(curve)

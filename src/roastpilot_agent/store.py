@@ -112,6 +112,18 @@ from roastpilot_agent.safety import SafetyEvaluation, SafetyVerdict, enabled_ope
 
 _log = logging.getLogger(__name__)
 
+
+class _PrivateParameters(tuple[object, ...]):
+    """Preserve positional SQLite values while redacting driver diagnostics."""
+
+    def __repr__(self) -> str:
+        return "_PrivateParameters(<redacted>)"
+
+
+def _private_parameters(*values: object) -> _PrivateParameters:
+    return _PrivateParameters(values)
+
+
 SCHEMA_V1 = """
 CREATE TABLE roast_runs (
   id TEXT PRIMARY KEY,                      -- uuid4
@@ -3476,7 +3488,7 @@ class RoastStore:
             " started_at_utc, created_at_utc, updated_at_utc, test_run,"
             " cloud_enrolled, learning_consent)"
             " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
+            _private_parameters(
                 run_id,
                 agent_phase.value,
                 profile.model_dump_json(),
@@ -3500,7 +3512,7 @@ class RoastStore:
             " EXISTS(SELECT 1 FROM roast_runs other WHERE other.id != r.id"
             " AND other.mcp_session_id = r.mcp_session_id) AS shared_session"
             " FROM roast_runs r WHERE r.id = ?",
-            (run_id,),
+            _private_parameters(run_id),
         )
         row = await cursor.fetchone()
         if row is None:
@@ -4365,7 +4377,7 @@ class RoastStore:
             " fault_reason = ?, log_dir = ?, export_manifest_json = ?, updated_at_utc = ?,"
             " mcp_session_id = COALESCE(mcp_session_id, ?)"
             " WHERE id = ?",
-            (
+            _private_parameters(
                 now,
                 outcome,
                 agent_phase.value,
@@ -4596,7 +4608,9 @@ class RoastStore:
             "UPDATE roast_runs SET operator_rating = ?,"
             " operator_notes = CASE WHEN ? THEN operator_notes ELSE ? END,"
             " updated_at_utc = ? WHERE id = ? AND completed_at_utc IS NOT NULL",
-            (rating, notes is ABSENT, None if notes is ABSENT else notes, _utc_now(), run_id),
+            _private_parameters(
+                rating, notes is ABSENT, None if notes is ABSENT else notes, _utc_now(), run_id
+            ),
         )
         await self._commit_connection(self.connection)
         if cursor.rowcount == 0:

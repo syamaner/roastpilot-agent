@@ -250,7 +250,7 @@ class ExportNotFound:
 class CreateReady:
     """Offline draft and saved consent for E2's future one-time state seed."""
 
-    draft: CreateDraft
+    draft: CreateDraft = field(repr=False)
     consent: ConsentSnapshot = field(repr=False)
 
     @property
@@ -280,7 +280,7 @@ class CurvePrepared:
     """Curve-only projection; it never changes the verified summary draft."""
 
     run_key: str
-    projection: CurveResult
+    projection: CurveResult = field(repr=False)
 
 
 def _empty_eligibility(key: str, gap: EvidenceGap) -> EligibilityEvidence:
